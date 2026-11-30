@@ -26,6 +26,7 @@ from .models import DirectoryLink, Finding, SourceRun, SourceSnapshot
 from .service import WorkstationsService
 from .sources import MAX_AGE, SourceError, valid_uuid, coherence_reasons
 from .projection import relationship_revision, device_aliases
+from .windows_source import windows_source_status
 from ..inventory.network_projection import projection_epoch
 
 controller_client = WorkstationsClient
@@ -211,6 +212,7 @@ def device(request: Request, device_key: DeviceKey, owner=Depends(actor), db: Se
     aliases = device_aliases(row) if 'device_key' in row else {device_key}
     links = [public_link(link) for link in db.scalars(select(DirectoryLink).where(DirectoryLink.device_key.in_(aliases)).order_by(DirectoryLink.created_at.desc()).limit(100))]
     return response({'device': row, 'links': links, 'source_revision': snapshot.generation if snapshot else None,
+                     'windows_source': windows_source_status(db, device_key, row),
                      **(snapshot_state(db, snapshot) if snapshot else {})})
 
 
