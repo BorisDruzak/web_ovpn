@@ -1104,3 +1104,52 @@ both roles in the ordinary read-only page/API, existing role preservation,
 and timer freshness. Source-code tests do not establish live acceptance or
 delivery of an external notification; notification delivery is a separate
 existing-channel contract.
+
+### Dedicated Helpdesk route listener
+
+Use the separate installer for each Helpdesk environment on the
+UI_VPN host. The listener accepts only POST /api/v1/network/diagnostics/checks
+from the configured Helpdesk IPv4 peer over TLS. A dedicated bearer credential
+authorizes only the fixed linux_route destination. It returns the route status
+and check time from the local kernel lookup. The worker runs without root
+privileges and writes the check outcome to its systemd journal.
+
+Use a root-owned 0700 directory at `/etc/openvpn-web/helpdesk-route-staging` for
+staging or `/etc/openvpn-web/helpdesk-route-production` for production.
+Install three root-owned 0600 files in it through the protected channel.
+
+- token.sha256 contains the lowercase SHA-256 digest of the independently issued
+  environment token. Install the original token in Helpdesk's protected credential
+  file.
+- tls-cert.pem contains the server certificate chain with the assigned listener
+  IP in its subject alternative name.
+- tls-key.pem contains the corresponding private key. Place the issuing CA's
+  public certificate in Helpdesk's trust store.
+
+From an exact Git archive, supply the offline wheels for
+deploy/helpdesk-route-staging-requirements.txt and run:
+
+~~~bash
+sudo bash deploy/install-helpdesk-route-staging.sh \
+  "$LISTEN_IP" "$PORT" "$STAGING_PEER_IP" "$DESTINATION_IP" "$WHEELHOUSE"
+~~~
+
+For production, choose a distinct port, issue separate credentials and run:
+
+~~~bash
+sudo bash deploy/install-helpdesk-route-staging.sh --production \
+  "$LISTEN_IP" "$PRODUCTION_PORT" "$PRODUCTION_PEER_IP" "$DESTINATION_IP" "$WHEELHOUSE"
+~~~
+
+The production service is `helpdesk-ui-vpn-route-production.service`. Use the
+same `--production` switch with `--disable` to stop that listener.
+
+The installer refuses an occupied port or existing deployment paths, verifies
+wheel hashes, and rolls back a failed activation. Verify the fixed route lookup
+from the corresponding Helpdesk host over certificate-validated TLS. Exercise
+the rejected token, destination, and method with the same TLS client. Record
+only the HTTP statuses and the successful check's result.
+
+Use `sudo bash deploy/install-helpdesk-route-staging.sh --disable` to stop the
+staging listener. The disable operations preserve the environment's protected
+credential files for recovery.

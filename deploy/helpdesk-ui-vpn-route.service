@@ -1,0 +1,34 @@
+[Unit]
+Description=Staging Helpdesk fixed UI_VPN route lookup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/helpdesk-ui-vpn-route
+EnvironmentFile=/etc/openvpn-web/helpdesk-route-staging/listener.env
+LoadCredential=token.sha256:/etc/openvpn-web/helpdesk-route-staging/token.sha256
+LoadCredential=tls-cert.pem:/etc/openvpn-web/helpdesk-route-staging/tls-cert.pem
+LoadCredential=tls-key.pem:/etc/openvpn-web/helpdesk-route-staging/tls-key.pem
+ExecStart=/opt/helpdesk-ui-vpn-route/venv/bin/python -m uvicorn app.helpdesk_route_api:create_app --factory --interface asgi3 --host ${HELPDESK_ROUTE_LISTEN} --port ${HELPDESK_ROUTE_PORT} --ssl-certfile ${CREDENTIALS_DIRECTORY}/tls-cert.pem --ssl-keyfile ${CREDENTIALS_DIRECTORY}/tls-key.pem --no-proxy-headers --no-access-log --no-server-header --http h11 --ws none --lifespan off --backlog 16 --limit-concurrency 8 --timeout-keep-alive 3 --timeout-graceful-shutdown 8
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target
