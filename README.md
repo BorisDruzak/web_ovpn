@@ -1,6 +1,15 @@
-# OpenVPN Web Manager
+# web_ovpn
 
 FastAPI/Jinja2 web UI for managing OpenVPN profiles through `vpnctl`, plus a read-only Network Observer backend through `netctl`.
+
+## Условия использования
+
+© 2026 Дрыжак Борис Николаевич. Для коммерческого использования собственного кода
+web_ovpn требуется предварительное письменное разрешение правообладателя и
+отдельный лицензионный договор. См. [LICENSE](LICENSE) и [COPYRIGHT](COPYRIGHT).
+OpenVPN и другие [сторонние компоненты](THIRD_PARTY_NOTICES.md) сохраняют свои лицензии.
+
+## Documentation
 
 Deployment runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
