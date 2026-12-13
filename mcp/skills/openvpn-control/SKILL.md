@@ -54,6 +54,14 @@ Do not paste employee search results, credentials or full logs into unrelated di
 
 ## Network checks
 
+- `openvpn_grandstream_status` reads PBX, gateway, phone, Web, TLS and SIP checks from Network Observer.
+  Supply a private IPv4 address as `ip` to include an observed host, or a digit string as `extension`
+  to read a dated local contact snapshot. With the configured SSH relay, request `live=true`
+  alone or with `extension` for current AMI TLS extension states in `liveExtension`.
+  A failed query or missing extension is inconclusive. Treat `liveRegistration: unavailable` literally.
+  Do not infer a live registration or a working call from a contact snapshot, ping or SIP OPTIONS.
+  See `docs/runbooks/grandstream-mcp.md` for evidence limits and snapshot format.
+
 - `openvpn_network_infrastructure` with `view=topology`, `node_id` and `port_name` returns the selected port and its confirmed, inventory and pending pairs, including evidence for pending pairs.
 
 - `openvpn_network_diagnostic_checks` lists the registered checks.

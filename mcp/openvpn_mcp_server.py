@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 BASE_URL_ENV = "OPENVPN_WEB_BASE_URL"
 TOKEN_ENV = "OPENVPN_WEB_API_TOKEN"
@@ -174,6 +177,14 @@ TOOLS: dict[str, dict[str, Any]] = {
     "openvpn_connections": tool_schema("List current OpenVPN connections."),
     "openvpn_nat_status": tool_schema("Show ViPNet NAT counters."),
     "openvpn_network_dashboard": tool_schema("Show network observer dashboard summary and source health."),
+    "openvpn_grandstream_status": tool_schema(
+        "Read Grandstream PBX, gateway, SIP, TLS and phone checks. Pass ip for an Observer lookup "
+        "or extension for a dated local UCM snapshot. Set live=true for current extension states "
+        "via the fixed SSH relay and AMI TLS. No live SIP addresses or call control.",
+        {"ip": {"type": "string", "format": "ipv4", "maxLength": 15},
+         "extension": {"type": "string", "pattern": "^[0-9]{2,10}$"},
+         "live": {"type": "boolean"}},
+    ),
     "openvpn_network_infrastructure": tool_schema(
         "Read the map. Use view=services for service checks (pass nextOffset as service_offset for more), "
         "view=topology for port confirmation gaps (optionally with node_id and port_name), "
@@ -770,7 +781,129 @@ def _infrastructure_snapshot(node_id: str | None, query: str | None, port_name: 
     return {**response, "infrastructure": {**metadata, "node": node, "neighbors": neighbors, **detail}}
 
 
+def _grandstream_contact(extension: str) -> dict[str, Any]:
+    result = {"extension": extension, "live": False, "state": "no_snapshot"}
+    root = os.environ.get("LOCALAPPDATA")
+    if not root:
+        return result
+    path = Path(root) / "GrandstreamDiagnostics" / "contacts.json"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("snapshot too large")
+        data = json.loads(raw)
+        observed = datetime.fromisoformat(data["observedAt"])
+        if observed.tzinfo is None or observed > datetime.now(timezone.utc):
+            raise ValueError("invalid timestamp")
+        contacts = data["contacts"]
+        if not isinstance(contacts, dict):
+            raise ValueError("invalid contacts")
+        if extension not in contacts:
+            return {**result, "observedAt": observed.isoformat(), "state": "not_in_snapshot"}
+        addresses = contacts[extension]
+        if not isinstance(addresses, list) or len(addresses) > 16:
+            raise ValueError("invalid address list")
+        ips = [str(ipaddress.IPv4Address(str(address))) for address in addresses]
+    except FileNotFoundError:
+        return result
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {**result, "state": "invalid_snapshot"}
+    return {**result, "state": "contact_recorded" if ips else "no_contact_recorded",
+            "observedAt": observed.isoformat(), "addresses": ips}
+
+
+def _grandstream_node(node: dict[str, Any]) -> dict[str, Any]:
+    fields = ("method", "state", "checkedAt", "stale", "target", "port", "required", "supplemental",
+              "reason", "attempts", "responseCode", "timeoutStage", "tlsExpiresAt", "httpStatus", "path")
+    return {
+        "id": node["id"], "status": node.get("mapStatus", "unknown"),
+        "checks": [{k: check[k] for k in fields if k in check}
+                   for check in node.get("serviceChecks", [])],
+    }
+
+
+def _grandstream_observer(ip: str) -> dict[str, Any]:
+    if not isinstance(ip, str) or len(ip) > 15:
+        raise ValueError("Expected an internal IPv4 address")
+    address = ipaddress.IPv4Address(ip)
+    if not address.is_private or any((address.is_loopback, address.is_link_local, address.is_multicast,
+                                      address.is_unspecified, address.is_reserved)):
+        raise ValueError("Expected an internal IPv4 address")
+    detail = api_request("GET", f"/api/v1/network/hosts/{address}")
+    host = detail.get("data", {}).get("host", {})
+    return {k: host[k] for k in ("ip", "mac", "status", "last_seen_at") if k in host}
+
+
+_AMI_QUERY = (
+    "ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
+    "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "ui-vpn-deploy",
+    "sudo -n /usr/bin/systemd-run --quiet --pipe --wait --collect --unit=openvpn-grandstream-query "
+    "-p DynamicUser=yes -p NoNewPrivileges=yes -p ProtectHome=yes -p RuntimeMaxSec=14 -p LimitCORE=0 "
+    "-p LoadCredential=ami.json:/etc/openvpn-web/grandstream/ami.json "
+    "-p LoadCredential=ami.crt:/etc/openvpn-web/grandstream/ami.crt "
+    "-p LoadCredential=ami.secret:/etc/openvpn-web/grandstream/ami.secret "
+    "/usr/bin/python3 -I /usr/local/lib/openvpn-web/grandstream_ami.py",
+)
+
+
+def _extension_states(data: dict, extension: str | None) -> dict:
+    observed = datetime.fromisoformat(data["observedAt"])
+    age = (datetime.now(timezone.utc) - observed).total_seconds()
+    states = data["states"]
+    if not -10 <= age <= 60 or not isinstance(states, dict) or not 1 <= len(states) <= 4096:
+        raise ValueError("Invalid AMI observation")
+    allowed = {"idle", "in_use", "busy", "unavailable", "ringing", "in_use_ringing",
+               "hold", "in_use_hold", "unknown"}
+    if any(not re.fullmatch(r"\d{2,10}", k, re.ASCII) or v not in allowed for k, v in states.items()):
+        raise ValueError("Unexpected extension state")
+    result = {"source": "AMI TLS ExtensionStateList", "observedAt": observed.isoformat(), "status": "ok"}
+    if extension:
+        return {**result, "extension": extension, "state": states.get(extension, "not_listed")}
+    return {**result, "states": states, "total": len(states),
+            "unavailable": sorted(k for k, v in states.items() if v == "unavailable")}
+
+
+def _grandstream_live(extension: str | None) -> dict:
+    # No MCP input reaches SSH. Only the server-side transient unit can read AMI credentials.
+    try:
+        reply = subprocess.run(_AMI_QUERY, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=21, check=True)
+        if len(reply.stdout) > 262144:
+            raise ValueError("AMI reply too large")
+        return _extension_states(json.loads(reply.stdout), extension)
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RecursionError):
+        return {"status": "query_failed"}
+
+
+def _grandstream_status(arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict) or set(arguments) - {"live"} not in (set(), {"ip"}, {"extension"}):
+        raise ValueError("Use either ip or extension")
+    live = arguments.get("live", False)
+    if not isinstance(live, bool) or (live and "ip" in arguments):
+        raise ValueError("Use live with an optional extension only")
+    result: dict[str, Any] = {"liveRegistration": "unavailable"}
+    if "extension" in arguments:
+        extension = arguments["extension"]
+        if not isinstance(extension, str) or not re.fullmatch(r"\d{2,10}", extension, re.ASCII):
+            raise ValueError("Invalid extension")
+        result["contactSnapshot"] = _grandstream_contact(extension)
+    if "ip" in arguments:
+        result["observer"] = _grandstream_observer(arguments["ip"])
+    if live:
+        result["liveExtension"] = _grandstream_live(arguments.get("extension"))
+    response = api_request("GET", "/api/v1/network/infrastructure")
+    graph = response.get("infrastructure") or {}
+    nodes = [_grandstream_node(n) for n in graph.get("nodes", [])
+             if re.match(r"^(grandstream-|ucm\d+-|ht\d+-)", n.get("id", ""), re.I | re.ASCII)]
+    result.update(snapshotAt=graph.get("snapshotAt"), availability=graph.get("availability", "unknown"),
+                  nodes=nodes)
+    return {"status": "ok" if nodes else "unknown", "grandstream": result}
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "openvpn_grandstream_status":
+        return _grandstream_status(arguments)
     if name.startswith(WORKSTATIONS_PREFIX):
         return _workstations_call(name, arguments)
     if name == "openvpn_status":
