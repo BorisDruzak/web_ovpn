@@ -35,6 +35,7 @@ ALLOWED_ROLES = frozenset(
         "opnsense_dns",
         "acti",
         "acti_backup",
+        "qwen",
     }
 )
 ALLOWED_SOURCES = frozenset({"gateway", "vpn_path", "target"})
@@ -219,6 +220,7 @@ def _directum_probe(ports: dict[str, int], postgresql: dict | None = None) -> st
 
 
 _ROLE_PROBES = {
+    "qwen": "/usr/bin/cat /var/lib/qwen-watch/public.json",
     "acti": "/usr/bin/sudo -n /usr/local/sbin/acti-v3-observe",
     "acti_backup": _powershell_probe(_ACTI_BACKUP_BODY, "acti_backup"),
     "file_server": _powershell_probe(
@@ -283,7 +285,21 @@ _ROLE_PROBES = {
     ),
 }
 
+_QWEN_FLAGS = (
+    "llama_active", "api_health", "model_loaded", "metrics_active", "generation_ok",
+    "gpu_detected", "endpoint_active", "journal_ok", "opensearch_ok",
+)
+_QWEN_MEASUREMENTS = (
+    "inflight", "queue", "prompt_tokens", "generated_tokens", "tokens_per_second",
+    "gpu_temp_c", "gpu_util_pct", "vram_used_mib", "vram_total_mib", "ram_used_pct",
+    "disk_used_pct", "cpu_load_pct", "llama_restarts", "errors_15m", "generation_age_s",
+)
+_QWEN_THRESHOLDS = {
+    "queue": (1, 5), "gpu_temp_c": (80, 85), "ram_used_pct": (90, 97),
+    "disk_used_pct": (85, 90), "errors_15m": (1, 3),
+}
 _ROLE_CHECK_NAMES = {
+    "qwen": _QWEN_FLAGS + _QWEN_MEASUREMENTS,
     "acti": tuple(service + "_active" for service in ACTI_SERVICES) + ACTI_FLAGS,
     "acti_backup": ACTI_BACKUP_FLAGS,
     "file_server": ("sshd_active", "smb_active", "data_disk_free"),
@@ -447,7 +463,7 @@ def collect(
             latency_ms = round((perf_counter() - started) * 1000, 3)
             if not isinstance(completed, subprocess.CompletedProcess) or completed.returncode != 0:
                 raise _ProbeFailure("transport")
-            payload = _parse_probe_payload(completed.stdout, strict=role in {"acti", "acti_backup"})
+            payload = _parse_probe_payload(completed.stdout, strict=role in {"acti", "acti_backup", "qwen"})
             checks = _checks_from_payload(role, source, payload, latency_ms)
             ports = configured_target.get("listener_ports", {})
             listeners = payload.get("listeners")
@@ -700,9 +716,36 @@ def _parse_probe_payload(stdout: Any, *, strict: bool = False) -> dict[str, Any]
     return payload
 
 
+def _qwen_checks(source: str, payload: dict[str, Any], latency_ms: float) -> list[dict[str, Any]]:
+    if set(payload) != {"sampled_at", *_ROLE_CHECK_NAMES["qwen"]}:
+        raise _ProbeFailure("unexpected_response")
+    sampled = payload["sampled_at"]
+    if type(sampled) is not int or not -30 <= time.time() - sampled <= 180:
+        raise _ProbeFailure("unexpected_response")
+    checks: list[dict[str, Any]] = []
+    for name in _QWEN_FLAGS:
+        _append_boolean_check(checks, source, payload, name, name, latency_ms)
+    for name in _QWEN_MEASUREMENTS:
+        value = payload[name]
+        if type(value) not in (int, float) or not 0 <= value <= 2**53:
+            raise _ProbeFailure("unexpected_response")
+        status = "ok"
+        if name in _QWEN_THRESHOLDS:
+            warning, critical = _QWEN_THRESHOLDS[name]
+            if value >= critical:
+                status = "critical"
+            elif value >= warning:
+                status = "warn"
+        checks.append({"name": name, "source": source, "status": status, "observed": value,
+                       "latency_ms": latency_ms})
+    return checks
+
+
 def _checks_from_payload(
     role: str, source: str, payload: dict[str, Any], latency_ms: float
 ) -> list[dict[str, Any]]:
+    if role == "qwen":
+        return _qwen_checks(source, payload, latency_ms)
     _require_role_payload(role, payload)
     checks: list[dict[str, Any]] = []
     if role == "acti_backup":
