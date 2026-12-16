@@ -1,0 +1,30 @@
+[Unit]
+Description=Read-only Network Observer incident checks
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=netctl openvpn-web
+StateDirectory=network-alerts
+StateDirectoryMode=0700
+WorkingDirectory=/usr/local/lib/network-alerts
+Environment=PYTHONPATH=/opt/openvpn-web
+ExecStart=/opt/openvpn-web/.venv/bin/python -B -u -m alerts.monitor
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
