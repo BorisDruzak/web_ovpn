@@ -1,0 +1,65 @@
+{
+  "cluster_permissions": [],
+  "index_permissions": [
+    {
+      "index_patterns": [
+        "logs-netwatch-*"
+      ],
+      "allowed_actions": [
+        "indices:data/read/search*"
+      ],
+      "fls": [
+        "@timestamp",
+        "opened",
+        "last_ok",
+        "type",
+        "event_id",
+        "device",
+        "port",
+        "level",
+        "kind",
+        "rooms",
+        "missing",
+        "cycle",
+        "if_index",
+        "speed_bps",
+        "link",
+        "uptime",
+        "reset",
+        "falls",
+        "ports",
+        "crc",
+        "sent",
+        "lost",
+        "active_count",
+        "queued_loss",
+        "switches",
+        "in_err",
+        "out_err",
+        "in_drop",
+        "out_drop",
+        "rx32",
+        "tx32",
+        "rx",
+        "tx",
+        "bc",
+        "mc",
+        "broadcast_reliable",
+        "ok",
+        "unreliable_broadcast",
+        "baseline_bps",
+        "bc_rate",
+        "mc_rate",
+        "rx_rate",
+        "tx_rate",
+        "rx32_rate",
+        "tx32_rate",
+        "in_err_rate",
+        "out_err_rate",
+        "in_drop_rate",
+        "out_drop_rate",
+        "crc_rate"
+      ]
+    }
+  ]
+}

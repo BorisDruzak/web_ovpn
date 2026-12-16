@@ -1,0 +1,16 @@
+{
+  "cluster_permissions": [
+    "indices:data/write/bulk"
+  ],
+  "index_permissions": [
+    {
+      "index_patterns": [
+        "logs-netwatch-*"
+      ],
+      "allowed_actions": [
+        "index",
+        "create_index"
+      ]
+    }
+  ]
+}

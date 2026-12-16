@@ -1,0 +1,175 @@
+{
+  "index_patterns": [
+    "logs-netwatch-*"
+  ],
+  "priority": 245,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "5s",
+      "codec": "best_compression"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "@timestamp": {
+          "type": "date"
+        },
+        "opened": {
+          "type": "date"
+        },
+        "last_ok": {
+          "type": "date"
+        },
+        "type": {
+          "type": "keyword"
+        },
+        "event_id": {
+          "type": "keyword"
+        },
+        "device": {
+          "type": "keyword"
+        },
+        "port": {
+          "type": "keyword"
+        },
+        "level": {
+          "type": "keyword"
+        },
+        "kind": {
+          "type": "keyword"
+        },
+        "rooms": {
+          "type": "keyword"
+        },
+        "missing": {
+          "type": "keyword"
+        },
+        "cycle": {
+          "type": "long"
+        },
+        "if_index": {
+          "type": "long"
+        },
+        "speed_bps": {
+          "type": "long"
+        },
+        "link": {
+          "type": "long"
+        },
+        "uptime": {
+          "type": "long"
+        },
+        "reset": {
+          "type": "long"
+        },
+        "falls": {
+          "type": "long"
+        },
+        "ports": {
+          "type": "long"
+        },
+        "crc": {
+          "type": "long"
+        },
+        "sent": {
+          "type": "long"
+        },
+        "lost": {
+          "type": "long"
+        },
+        "active_count": {
+          "type": "long"
+        },
+        "queued_loss": {
+          "type": "long"
+        },
+        "switches": {
+          "type": "long"
+        },
+        "in_err": {
+          "type": "long"
+        },
+        "out_err": {
+          "type": "long"
+        },
+        "in_drop": {
+          "type": "long"
+        },
+        "out_drop": {
+          "type": "long"
+        },
+        "rx32": {
+          "type": "long"
+        },
+        "tx32": {
+          "type": "long"
+        },
+        "rx": {
+          "type": "unsigned_long"
+        },
+        "tx": {
+          "type": "unsigned_long"
+        },
+        "bc": {
+          "type": "unsigned_long"
+        },
+        "mc": {
+          "type": "unsigned_long"
+        },
+        "broadcast_reliable": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "unreliable_broadcast": {
+          "type": "boolean"
+        },
+        "baseline_bps": {
+          "type": "double"
+        },
+        "bc_rate": {
+          "type": "double"
+        },
+        "mc_rate": {
+          "type": "double"
+        },
+        "rx_rate": {
+          "type": "double"
+        },
+        "tx_rate": {
+          "type": "double"
+        },
+        "rx32_rate": {
+          "type": "double"
+        },
+        "tx32_rate": {
+          "type": "double"
+        },
+        "in_err_rate": {
+          "type": "double"
+        },
+        "out_err_rate": {
+          "type": "double"
+        },
+        "in_drop_rate": {
+          "type": "double"
+        },
+        "out_drop_rate": {
+          "type": "double"
+        },
+        "crc_rate": {
+          "type": "double"
+        },
+        "context": {
+          "type": "text"
+        },
+        "detail": {
+          "type": "text"
+        }
+      }
+    }
+  }
+}

@@ -11,12 +11,15 @@ from pathlib import Path
 from netctl.config import DEFAULT_CONFIG, load_config_sources, load_secrets
 from .context import snapshot
 from .probes import ping, poll
+from . import shipping
 from .rules import Signal, deltas, faults, link_signal, load_signal, observe, storm
 
 DIRECTORY = Path("/var/lib/network-alerts")
 STATE = DIRECTORY / "state.json"
 FEED = DIRECTORY / "feed.json"
 INTERVAL = 15
+SEARCH = os.environ.get("NETWORK_ALERTS_SEARCH", "")
+OUTBOX = DIRECTORY / "outbox"
 UNKNOWN = "Кабинет не установлен"
 MONITOR = "Network Observer"
 
@@ -60,6 +63,7 @@ def evaluate_port(state, now, device, meta, memory, sample, unreliable):
     memory["sample"] = sample
     if unreliable:
         rates.pop("bc", None)
+    memory.update(cycle=now, rates=rates)
     if rates:
         emit(*storm(rates))
         for signal, bad in faults(rates):
@@ -74,6 +78,7 @@ def evaluate_switch(state, now, device, samples, ports, unreliable):
     missing = Signal("Нет опроса SNMP", "Два неудачных опроса", True, 2)
     report(state, now, device, "", missing, not samples)
     if not samples:
+        state.setdefault("coverage", {}).setdefault(device, {"last": 0, "ports": 0})
         return
     required = (
         ("mc", "link", "rx", "tx") if unreliable else ("bc", "mc", "link", "rx", "tx")
@@ -234,6 +239,7 @@ async def cycle(state, sources, targets, secrets, ports, flags):
             state, now, name, samples, ports.get(name, {}), flags.get(name, False)
         )
     for name, loss in zip(targets, results[len(sources) :]):
+        state.setdefault("loss", {})[name] = loss
         detail = "Сбой пробы" if loss is None else f"Потеряно {loss} из 4 пакетов"
         report(
             state,
@@ -243,6 +249,11 @@ async def cycle(state, sources, targets, secrets, ports, flags):
             Signal("Доступность", detail, True, 2 if loss == 1 else 1),
             loss != 0,
         )
+    if SEARCH:
+        try:
+            shipping.enqueue(OUTBOX, state, ports, now)
+        except Exception as exc:
+            print("OpenSearch staging error", type(exc).__name__, flush=True)
     publish(state, now)
 
 
@@ -259,7 +270,10 @@ async def main():
     secrets = load_secrets()
     next_refresh = 0
     ports, flags = {}, {}
+    sender = asyncio.create_task(shipping.forward(OUTBOX, SEARCH)) if SEARCH else None
     while True:
+        if sender and sender.done():
+            sender.result()
         started = time.monotonic()
         if started >= next_refresh:
             ports, flags = await asyncio.to_thread(

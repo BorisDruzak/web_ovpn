@@ -1,0 +1,5 @@
+[Service]
+# Use the HTTPS authority covered by the pilot CA, without a trailing slash.
+Environment=NETWORK_ALERTS_SEARCH=https://search.example.org:9200
+LoadCredential=search-password:/etc/os611-export/password
+LoadCredential=search-ca:/etc/os611-export/ca.crt
