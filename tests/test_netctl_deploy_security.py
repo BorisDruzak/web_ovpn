@@ -9,7 +9,7 @@ def test_netctl_collect_service_runs_as_dedicated_user():
 
     assert "User=netctl" in unit
     assert "Group=netctl" in unit
-    assert "ExecStart=/usr/local/sbin/netctl --json collect all" in unit
+    assert "ExecStart=/usr/bin/flock -F -w 1260 /var/lib/netctl/scheduled.lock /usr/local/sbin/netctl --json collect all --reconcile" in unit
 
 
 def test_netctl_collect_timer_retries_on_a_calendar_even_after_a_failed_run():

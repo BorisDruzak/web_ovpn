@@ -23,8 +23,11 @@ import subprocess
 import sys
 
 
+SCHEDULED_LOCK = ["/usr/bin/flock", "-F", "-w", "1260", "/var/lib/netctl/scheduled.lock"]
+
 EXPECTED_EXEC_STARTS = {
     "netctl-collect.service": [
+        *SCHEDULED_LOCK,
         "/usr/local/sbin/netctl",
         "--json",
         "collect",
@@ -33,6 +36,7 @@ EXPECTED_EXEC_STARTS = {
     ],
     "netctl-reconcile.service": ["/usr/local/sbin/netctl", "--json", "reconcile", "--availability"],
     "netctl-retention.service": [
+        *SCHEDULED_LOCK,
         "/usr/local/sbin/netctl",
         "--json",
         "retention",
@@ -61,7 +65,7 @@ EXPECTED_PROPERTIES = {
         "NoNewPrivileges": "yes",
         "PrivateTmp": "yes",
         "ProtectHome": "yes",
-        "TimeoutStartUSec": "1min 30s",
+        "TimeoutStartUSec": "20min",
         "TimeoutStopUSec": "15s",
     },
     "netctl-retention.timer": {

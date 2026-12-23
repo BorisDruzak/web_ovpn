@@ -44,7 +44,14 @@ def test_installer_installs_and_enables_retention_only_after_systemd_verificatio
 def test_systemd_verifier_expects_the_retention_command() -> None:
     verifier = runpy.run_path(str(VERIFIER))
 
+    prefix = ["/usr/bin/flock", "-F", "-w", "1260", "/var/lib/netctl/scheduled.lock"]
+    for service in ("netctl-retention.service", "netctl-collect.service"):
+        expected = verifier["EXPECTED_EXEC_STARTS"][service]
+        assert expected[:len(prefix)] == prefix
+        lines = (ROOT / "deploy" / service).read_text(encoding="utf-8").splitlines()
+        assert [line for line in lines if line.startswith("ExecStart=")] == ["ExecStart=" + " ".join(expected)]
     assert verifier["EXPECTED_EXEC_STARTS"]["netctl-retention.service"] == [
+        *prefix,
         "/usr/local/sbin/netctl",
         "--json",
         "retention",
@@ -55,10 +62,10 @@ def test_systemd_verifier_expects_the_retention_command() -> None:
     ]
     assert verifier["EXPECTED_PROPERTIES"]["netctl-retention.timer"]["TimersCalendar"] == "*-*-* 03:17:00"
     properties = verifier["EXPECTED_PROPERTIES"]["netctl-retention.service"]
-    assert properties["TimeoutStartUSec"] == "1min 30s"
+    assert properties["TimeoutStartUSec"] == "20min"
     assert properties["TimeoutStopUSec"] == "15s"
     unit = (ROOT / "deploy" / "netctl-retention.service").read_text(encoding="utf-8")
-    assert "TimeoutStartSec=90s" in unit.splitlines()
+    assert "TimeoutStartSec=20min" in unit.splitlines()
     assert "TimeoutStopSec=15s" in unit.splitlines()
 
 
