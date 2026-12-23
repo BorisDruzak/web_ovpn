@@ -26,6 +26,9 @@
 
 ## Diagnostics workflow
 
+- After the December 2026 cutover, distinguish the HP production gateway from the older DNS appliance. Qualify VM identifiers with their hypervisor. Check the current network configuration revision before attributing a LAN gateway address to a router.
+- Start with OpenVPN Control. For gateway routes, interface counters, firewall logs and Netpolicy incidents use the read-only `opnsense` MCP when available. Compare the observer's RouterOS next hop and the firewall's next hop separately. Never infer service health from management access alone.
+
 - For OpenVPN, client access, Network Observer, MikroTik/RouterOS, IPsec site-to-site, RouterOS backups, and network collection diagnostics, use the local Codex `openvpn-control` plugin and MCP tools first.
 - Prefer read-only MCP tools before any changes: `openvpn_diagnostic_snapshot`, `openvpn_status`, `openvpn_network_dashboard`, `openvpn_network_hosts`, `openvpn_network_ipsec`, `openvpn_routeros_backups`, and `openvpn_network_logs`.
 - Use direct SSH, Winbox, manual `vpnctl`, or manual `netctl` only as a fallback when MCP/API output is unavailable, stale, contradictory, or the user explicitly asks for low-level server/router work.

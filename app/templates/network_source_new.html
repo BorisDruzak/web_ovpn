@@ -8,7 +8,7 @@
   <form class="form grid-form" method="post" action="/network/sources/new">
     <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
     <label>Name <input name="name" value="{{ form_values.name or 'mikrotik-main' }}"></label>
-    <label>Host <input name="host" value="{{ form_values.host or '192.168.100.250' }}"></label>
+    <label>Host <input name="host" required placeholder="Адрес управления источником" value="{{ form_values.host or '' }}"></label>
     <label>Port <input name="port" value="{{ form_values.port or '8729' }}"></label>
     <label>Username <input name="username" value="{{ form_values.username or 'netobserver' }}"></label>
     <label>Secret ref <input name="secret_ref" value="{{ form_values.secret_ref or 'mikrotik-main' }}"></label>
