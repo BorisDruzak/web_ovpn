@@ -53,20 +53,20 @@ class PhaseAdmissionReview:
 
     def _closed(self,job,candidate):
         """No old receipt/TTL is authority for this fresh phase admission."""
+        review = QueueAdmissionReview(self.settings, clock=self.clock)
+        archived = review.foreign_history(job, candidate)
+        if archived is not None:
+            current = ClosedFailureEvidence(self.settings, clock=self.clock).load(job.job_id)
+            if current['history_sha256'] != archived['history_sha256']:
+                raise denied()
+            return archived['lease_ids'], archived['history_sha256'], self.io.digest(archived)
+        return self._live_closed(job, candidate)
+
+    def _live_closed(self, job, candidate):
         if 'workflow' in job.request['plan']['payload']:
             store=control_module('setup_phases').WorkflowPhaseStore(self.settings)
             if store.records(job)['system']['result'] is not None:
-                from .setup_workflow_closed import ClosedWorkflowEvidence
-                service=ClosedWorkflowEvidence(self.settings);closed=service.load(job.job_id)
-                fresh=self.observer(job);MaintenanceReview(self.settings)._validate_joined(closed['original'],fresh)
-                if len(fresh['computer']['objects'])!=1 or any(fresh['computer']['objects'][0].get(k)!=v
-                        for k,v in closed['computer'].items()):raise denied()
-                proof=(self.quiet or service.quiet)(job)
-                if (proof.get('quiet') is not True or proof.get('machine_uuid')!=job.machine_uuid
-                        or proof.get('boot_id')!=fresh['boot_id']):raise denied()
-                QueueAdmissionReview.distinct_candidate(candidate.request['identities'],job.request['identities'],fresh['computer'])
-                if service.load(job.job_id)['history_sha256']!=closed['history_sha256']:raise denied()
-                return [],closed['history_sha256'],self.io.digest({'fresh':fresh,'processes':proof})
+                return self._closed_workflow(job, candidate)
         closed=ClosedFailureEvidence(self.settings,clock=self.clock).load(job.job_id)
         fresh=self.observer(job)
         if 'partial_local' in fresh:
@@ -78,6 +78,24 @@ class PhaseAdmissionReview:
         again=ClosedFailureEvidence(self.settings,clock=self.clock).load(job.job_id)
         if again['history_sha256']!=closed['history_sha256']:raise denied()
         return closed['lease_ids'],closed['history_sha256'],self.io.digest(fresh)
+
+    def _closed_workflow(self, job, candidate):
+        from .setup_workflow_closed import ClosedWorkflowEvidence
+        service = ClosedWorkflowEvidence(self.settings)
+        closed = service.load(job.job_id)
+        fresh = self.observer(job)
+        MaintenanceReview(self.settings)._validate_joined(closed['original'], fresh)
+        objects = fresh['computer']['objects']
+        if len(objects) != 1 or any(objects[0].get(k) != v for k, v in closed['computer'].items()):
+            raise denied()
+        proof = (self.quiet or service.quiet)(job)
+        if (proof.get('quiet') is not True or proof.get('machine_uuid') != job.machine_uuid
+                or proof.get('boot_id') != fresh['boot_id']):
+            raise denied()
+        QueueAdmissionReview.distinct_candidate(candidate.request['identities'], job.request['identities'], fresh['computer'])
+        if service.load(job.job_id)['history_sha256'] != closed['history_sha256']:
+            raise denied()
+        return [], closed['history_sha256'], self.io.digest({'fresh': fresh, 'processes': proof})
 
     def admit_phase_candidate(self,job_id,phase,ticket_sha256):
         try:

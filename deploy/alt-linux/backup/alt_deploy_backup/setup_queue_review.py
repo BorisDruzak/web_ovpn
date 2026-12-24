@@ -2,14 +2,18 @@
 from datetime import timedelta, datetime
 import copy
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import re
 import stat
 import uuid
 
-from .setup_compat import control_module, setup_settings
+from .setup_compat import control_module, setup_settings, history_fingerprint
+from .setup_closed_failure import ClosedFailureEvidence
 from .setup_maintenance_review import MaintenanceReview, maintenance_lock
+
+SHA256_PATTERN = r'[0-9a-f]{64}'
 
 
 def denied():
@@ -38,6 +42,80 @@ class QueueAdmissionReview(MaintenanceReview):
     purpose = 'queued_other_machine_only'
     plan_directory = 'setup-queue-review-plans'
     review_directory = 'setup-queue-reviews'
+
+    def foreign_history(self, old, candidate):
+        """Only a durably finished failure outside its execution window can be local evidence."""
+        submitted = self.jobs.timestamp(candidate.request['plan']['created_at'])
+        cutoff = submitted - timedelta(hours=6)
+        if self.jobs.timestamp(old.status['updated_at']) > cutoff:
+            return None
+        if 'workflow' in old.status:
+            # A consumed late phase still needs its own live quiet-process proof.
+            return None
+        closed = ClosedFailureEvidence(self.settings, clock=self.clock).load(old.job_id)
+        execution = self._read(old.job_dir/'execution.json')
+        if self.jobs.timestamp(execution['finished_at']) > cutoff:
+            return None
+        original = closed['original']
+        incoming = candidate.request['plan']['payload']
+        self.distinct_candidate(candidate.request['identities'], old.request['identities'], original['computer'])
+        old_key, new_key = (p['ssh_binding']['host_public_sha256'] for p in (original, incoming))
+        if (not all(re.fullmatch(SHA256_PATTERN, key) for key in (old_key, new_key))
+                or old_key == new_key
+                or ipaddress.ip_address(original['machine']['ip']) == ipaddress.ip_address(incoming['machine']['ip'])):
+            raise denied()
+        identity = control_module('setup_phases').effective_identity(self.settings, candidate)
+        computer = original['computer']
+        self.distinct_candidate(identity, old.request['identities'], computer)
+        if identity.get('computer_guid') and not computer['objects']:
+            # A failed first join can have created a computer after planning.
+            directory = control_module('setup').SetupService(self.settings).directory
+            computer = directory.computer(old.request['identities']['hostname'])
+            if len(computer['objects']) != 1:
+                raise denied()
+            self.distinct_candidate(identity, old.request['identities'], computer)
+        return {'job_id': old.job_id, 'history_sha256': closed['history_sha256'],
+                'lease_ids': sorted(closed['lease_ids']), 'computer': computer}
+
+    def _check_other_work(self, repository, candidate, allowed):
+        phases = control_module('setup_phases')
+        for job in repository.jobs.list():
+            if job.job_id in allowed or job.state not in self.jobs.ACTIVE_SETUP_STATES:
+                continue
+            if job.status.get('kind') != 'setup':
+                raise denied()
+            if (job.state == 'queued' and not job.status['claimed']
+                    and job.status['admission_sequence'] > candidate.status['admission_sequence']):
+                continue
+            if not phases.idle_workflow(self.settings, repository.get(job.job_id)):
+                raise denied()
+
+    def _archived_snapshot(self, old_id, candidate, repository):
+        retry = control_module('setup_retry')
+        reviewed = retry.reviewed_jobs(self.settings)
+        active = [j for j in repository.list() if j.job_id not in reviewed
+                  and j.state == 'unknown_requires_review']
+        records = []
+        for job in sorted(active, key=lambda j: j.job_id):
+            proof = self.foreign_history(job, candidate)
+            if proof is None:
+                return None
+            records.append(proof)
+        if not records or records[0]['job_id'] != old_id:
+            raise denied()
+        allowed = reviewed | {r['job_id'] for r in records} | {candidate.job_id}
+        self._check_other_work(repository, candidate, allowed)
+        reviewed_runs = retry.reviewed_legacy_runs(self.settings)
+        leases = sorted(r['reservation_id'] for r in self.jobs.unresolved_legacy_reservations(self.settings)
+                        if r['run_id'] not in reviewed_runs)
+        if leases != sorted(item for r in records for item in r['lease_ids']):
+            raise denied()
+        # Also validate the ledger outside the per-failure capsules (claims, events, reviews).
+        history_fingerprint(self.settings.state_root)
+        return {'job_id': old_id, 'history': {r['job_id']: r['history_sha256'] for r in records},
+                'lease_ids': leases, 'evidence': {'closed_jobs': records},
+                'validator_sha256': hashlib.sha256(Path(__file__).with_name('setup_closed_failure.py').read_bytes()).hexdigest(),
+                'purpose': self.purpose, 'execution_window_seconds': 21600}
 
     @staticmethod
     def distinct_candidate(identity, original, computer):
@@ -72,14 +150,21 @@ class QueueAdmissionReview(MaintenanceReview):
 
     def _queue_snapshot(self, old_id, candidate_id):
         candidate, reference = self._candidate(candidate_id)
-        snapshot = self._snapshot(old_id, candidate_job_id=candidate_id)
-        old = self.jobs.SetupJobRepository(self.settings).get(old_id)
-        self.distinct_candidate(candidate.request['identities'], old.request['identities'], snapshot['evidence']['computer'])
+        repository = self.jobs.SetupJobRepository(self.settings)
+        snapshot = self._archived_snapshot(old_id, candidate, repository)
+        if snapshot is None:
+            snapshot = self._snapshot(old_id, candidate_job_id=candidate_id)
+        records = covered_jobs(snapshot)
+        for record in records:
+            old = repository.get(record['job_id'])
+            self.distinct_candidate(candidate.request['identities'], old.request['identities'], record['computer'])
         phases=control_module('setup_phases')
         for idle in self.jobs.SetupJobRepository(self.settings).list():
-            if idle.job_id in (old_id,candidate_id) or not phases.idle_workflow(self.settings,idle):continue
+            if idle.job_id == candidate_id or not phases.idle_workflow(self.settings,idle):continue
             identity=phases.effective_identity(self.settings,idle)
-            self.distinct_candidate(identity,old.request['identities'],snapshot['evidence']['computer'])
+            for record in records:
+                old = repository.get(record['job_id'])
+                self.distinct_candidate(identity,old.request['identities'],record['computer'])
             self.distinct_candidate(identity,candidate.request['identities'],candidate.request['plan']['payload']['computer'])
         if self._candidate(candidate_id)[1] != reference: raise denied()
         return dict(snapshot, candidate=reference,
@@ -172,7 +257,7 @@ class QueueAdmissionReview(MaintenanceReview):
                 payload = plan['payload']
                 if (payload['candidate']['job_id'] != candidate_job_id
                         or self._plan_snapshot(payload) != payload): raise denied()
-                return {'job_ids': {payload['job_id']}, 'lease_ids': set(payload['lease_ids'])}
+                return {'job_ids': {r['job_id'] for r in covered_jobs(payload)}, 'lease_ids': set(payload['lease_ids'])}
         except Exception: raise denied() from None
 
     def admit_candidate(self, candidate_job_id):
@@ -189,11 +274,29 @@ class QueueAdmissionReview(MaintenanceReview):
                     reviewed = control_module('setup_retry').reviewed_jobs(self.settings)
                     blocked = [job for job in self.jobs.SetupJobRepository(self.settings).list()
                                if job.state == 'unknown_requires_review' and job.job_id not in reviewed]
-                    if len(blocked) != 1: raise denied()
-                    plan = self.plan(blocked[0].job_id, candidate_job_id)
+                    if not blocked: raise denied()
+                    plan = self.plan(min(j.job_id for j in blocked), candidate_job_id)
                     self.confirm(plan['plan_id'], plan['sha256'])
                 return self.for_candidate(candidate_job_id)
         except Exception: raise denied() from None
+
+
+def covered_jobs(payload):
+    evidence = payload['evidence']
+    if 'closed_jobs' not in evidence:
+        if len(payload['lease_ids']) != 2:
+            raise denied()
+        return [{'job_id': payload['job_id'], 'computer': evidence['computer']}]
+    rows = evidence['closed_jobs']
+    if (set(evidence) != {'closed_jobs'} or not isinstance(rows, list) or not rows
+            or rows[0]['job_id'] != payload['job_id']
+            or [r['job_id'] for r in rows] != sorted(payload['history'])
+            or any(set(r) != {'job_id','computer','lease_ids','history_sha256'}
+                   or len(r['lease_ids']) != 2 or r['history_sha256'] != payload['history'][r['job_id']]
+                   for r in rows)
+            or sorted(item for r in rows for item in r['lease_ids']) != payload['lease_ids']):
+        raise denied()
+    return rows
 
 
 def validate_artifacts(root):
@@ -222,7 +325,7 @@ def validate_artifacts(root):
         return values
     for path, value in documents(QueueAdmissionReview.plan_directory):
         sha = value.get('sha256')
-        if (not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha)
+        if (not isinstance(sha, str) or not re.fullmatch(SHA256_PATTERN, sha)
                 or path.name != QueueAdmissionReview.prefix+sha+'.json'
                 or set(value) != {'schema_version','operation','created_at','expires_at','payload','content_sha256','plan_id','sha256'}
                 or type(value['schema_version']) is not int or value['schema_version'] != 1
@@ -238,23 +341,23 @@ def validate_artifacts(root):
                 or type(payload['execution_window_seconds']) is not int or payload['execution_window_seconds'] != 21600
                 or not isinstance(payload['history'], dict) or not payload['history']
                 or any(not isinstance(k,str) or Path(k).is_absolute() or '..' in Path(k).parts
-                       or not isinstance(v,str) or not re.fullmatch('[0-9a-f]{64}',v) for k,v in payload['history'].items())
-                or not isinstance(payload['lease_ids'],list) or len(set(payload['lease_ids'])) != 2
-                or len(payload['lease_ids']) != 2
+                       or not isinstance(v,str) or not re.fullmatch(SHA256_PATTERN,v) for k,v in payload['history'].items())
+                or not isinstance(payload['lease_ids'],list) or len(set(payload['lease_ids'])) != len(payload['lease_ids'])
                 or any(not isinstance(x,str) or not re.fullmatch('[0-9a-f]{32}',x) for x in payload['lease_ids'])
-                or any(not isinstance(payload[k],str) or not re.fullmatch('[0-9a-f]{64}',payload[k])
+                or any(not isinstance(payload[k],str) or not re.fullmatch(SHA256_PATTERN,payload[k])
                        for k in ('validator_sha256','queue_validator_sha256'))): raise denied()
         reference = payload['candidate']
         if (not isinstance(reference,dict) or set(reference) != {'job_id','request_sha256','status_sha256',
                                                               'plan_sha256','identities','source_sha256'}): raise denied()
         candidate = repository.get(reference['job_id'])
-        old = repository.get(payload['job_id'])
         initial = initial_candidate_status(candidate, setup_settings(root))
         if reference != {'job_id':candidate.job_id,'request_sha256':io.digest(candidate.request),
             'status_sha256':io.digest(initial),'plan_sha256':candidate.status['plan_sha256'],
             'identities':candidate.request['identities'],
             'source_sha256':candidate.request['plan']['payload'].get('source_sha256')}: raise denied()
-        QueueAdmissionReview.distinct_candidate(reference['identities'],old.request['identities'],payload['evidence']['computer'])
+        for record in covered_jobs(payload):
+            old = repository.get(record['job_id'])
+            QueueAdmissionReview.distinct_candidate(reference['identities'], old.request['identities'], record['computer'])
         plans[sha] = value
     for path, value in documents(QueueAdmissionReview.review_directory):
         sha = value.get('review_sha256')
