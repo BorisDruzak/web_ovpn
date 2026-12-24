@@ -85,6 +85,43 @@ def test_retained_v2_validator_names_survive_additive_native_code_shipping():
     assert not valid_validator_catalog(old)
 
 
+def test_offline_history_is_bound_to_one_live_late_phase(workflow_maintenance,monkeypatch):
+    from types import SimpleNamespace
+    from alt_deploy_backup.setup_queue_review import QueueAdmissionReview
+    from alt_deploy_backup.setup_workflow_maintenance import validate_payload
+    review,_,_,job,_,_,quiet,_=workflow_maintenance
+    repo,closed,leases=review._discover()
+    old=SimpleNamespace(job_id='job-20240101T000000Z-12345678')
+    historical=dict(job_id=old.job_id,kind='closed_full_failure',failed_run_id='setup-run-'+'a'*32,
+        configuration_run_id='b'*32,history_sha256='a'*64,lease_ids=['1'*32,'2'*32],manifest={})
+    original=repo.get
+    monkeypatch.setattr(repo,'get',lambda key:old if key==old.job_id else original(key))
+    monkeypatch.setattr(review,'_discover',lambda:(repo,[historical,*closed],historical['lease_ids']+leases))
+    def archived(self,previous,candidate):
+        assert previous==old
+        assert candidate.job_id==job.job_id
+        return dict(job_id=old.job_id,history_sha256=historical['history_sha256'],
+                    lease_ids=historical['lease_ids'],computer={'objects':[]})
+    monkeypatch.setattr(QueueAdmissionReview,'foreign_history',archived)
+    observed=[]
+    observe=review.observer
+    def live(current):
+        observed.append(current.job_id)
+        return observe(current)
+    monkeypatch.setattr(review,'observer',live)
+    payload=review._snapshot_all()
+    assert observed==[job.job_id]
+    assert [r['mode'] for r in payload['covered']]==['foreign_history','phase_joined']
+    for key in ('anchor_job_id','history_sha256','lease_ids','job_id'):
+        invalid=copy.deepcopy(payload)
+        invalid['covered'][0]['evidence'][key]=None
+        with pytest.raises(ControlError):
+            validate_payload(invalid)
+    quiet['quiet']=False
+    with pytest.raises(ControlError):
+        review._snapshot_all()
+
+
 def test_late_phase_maintenance_plan_accepts_large_retained_history(workflow_maintenance, monkeypatch):
     from alt_deploy.setup_plans import digest
     import alt_deploy_backup.setup_maintenance_coverage as module

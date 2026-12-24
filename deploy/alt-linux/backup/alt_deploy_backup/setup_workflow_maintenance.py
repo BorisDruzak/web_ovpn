@@ -9,6 +9,19 @@ from .setup_maintenance_coverage import MaintenanceCoverage
 from .setup_maintenance_review import denied,review_history
 
 
+def _validate_foreign_history(rows):
+    phases=[r['job_id'] for r in rows if r['kind']=='closed_workflow_phase']
+    for row in rows:
+        if row['mode']!='foreign_history':
+            continue
+        proof=row['evidence']
+        if (len(phases)!=1 or proof.get('anchor_job_id')!=phases[0]
+                or set(proof)!={'anchor_job_id','job_id','lease_ids','history_sha256','computer'}
+                or not isinstance(proof['computer'],dict)
+                or any(row[k]!=proof[k] for k in ('job_id','lease_ids','history_sha256'))):
+            raise denied()
+
+
 def validate_payload(value):
     fields={'covered','job_ids','lease_ids','history','validators','purpose','execution_window_seconds'}
     if (not isinstance(value,dict) or set(value)!=fields or value['purpose']!='controller_maintenance_only'
@@ -38,11 +51,12 @@ def validate_payload(value):
                     or proof['machine_uuid']!=row['evidence']['machine']['uuid']
                     or proof['hostname']!=row['evidence']['machine']['hostname']
                     or proof['boot_id']!=row['evidence']['boot_id']):raise denied()
-        elif (row['phase'] is not None or row['process_evidence'] is not None or row['mode'] not in ('joined','partial_ad')
+        elif (row['phase'] is not None or row['process_evidence'] is not None or row['mode'] not in ('joined','partial_ad','foreign_history')
                 or len(row['lease_ids'])!=2):raise denied()
         if any(not re.fullmatch('[0-9a-f]{32}',v) for v in row['lease_ids']):raise denied()
         ids.append(row['job_id']);leases+=row['lease_ids']
     if not has_phase or ids!=value['job_ids'] or sorted(leases)!=value['lease_ids']:raise denied()
+    _validate_foreign_history(value['covered'])
 
 
 class WorkflowMaintenanceCoverage(MaintenanceCoverage):
@@ -77,19 +91,20 @@ class WorkflowMaintenanceCoverage(MaintenanceCoverage):
 
     def _snapshot_all(self):
         repository,closed,leases=self._discover();history=self._history(closed);validators=self._validators();covered=[]
+        phases=[r for r in closed if r['kind']=='closed_workflow_phase']
+        anchor=repository.get(phases[0]['job_id']) if len(phases)==1 else None
         for row in closed:
-            job=repository.get(row['job_id']);fresh=self.observer(job);process=None;phase=None
+            job=repository.get(row['job_id']);process=None;phase=None
             if row['kind']=='closed_workflow_phase':
+                fresh=self.observer(job)
                 self._validate_joined(row['original'],fresh)
                 if (len(fresh['computer']['objects'])!=1 or any(fresh['computer']['objects'][0].get(k)!=v
                         for k,v in row['computer'].items())):raise denied()
                 process=self.quiet(job);mode='phase_joined';phase=row['phase'];run_id=row['legacy_run_id']
             else:
                 run_id=row['failed_run_id']
-                if 'partial_local' in fresh:
-                    from .setup_partial_observation import validate_evidence
-                    validate_evidence(row,fresh,mode='partial_ad');mode='partial_ad'
-                else:self._validate_joined(row['original'],fresh);mode='joined'
+                mode,fresh=self._coverage_evidence(job,row,anchor)
+                if mode=='prejoin_local':raise denied()
             covered.append({'job_id':row['job_id'],'kind':row['kind'],'legacy_run_id':run_id,
                 'configuration_run_id':row['configuration_run_id'],'phase':phase,'history_sha256':row['history_sha256'],
                 'lease_ids':row['lease_ids'],'mode':mode,'evidence':fresh,'process_evidence':process})
