@@ -62,6 +62,21 @@ def _validate_ntp_failure(result, events, finalizers):
         raise denied()
 
 
+def _permitted_origin(original, phase):
+    if original.get('recovery_resolution') or original.get('partial_local_resolution'):
+        return False
+    binding = original.get('existing_assignment')
+    proof = original.get('prejoin_retry')
+    if binding is None:
+        return proof is None
+    # ClosedFailureEvidence independently reopens the entire NTP predecessor,
+    # original review and its two leases before any live admission.
+    return (phase == 'upgrade' and isinstance(proof, dict) and binding.get('revision') == 1
+            and binding.get('result') == 'failed' and binding.get('run_id') == proof['failed_run_id']
+            and proof.get('binding_sha256') == control_module('setup_plans').digest(binding)
+            and 'result' in proof.get('evidence_sha256', {}) and bool(original.get('predecessor_job')))
+
+
 def validate_prejoin_compatibility(original, result, events):
     """Recognize only the complete failed compatibility gate before first join.
 
@@ -74,8 +89,7 @@ def validate_prejoin_compatibility(original, result, events):
     phase = result.get('phase')
     finalizers = ('task-3bff097f8cfb64be', 'task-55f514a300181b34',
                   'task-0df1c31dec416be0', 'task-aa008671aca81205')
-    if (original.get('engine_schema_version') != 2 or original.get('existing_assignment') is not None
-            or any(original.get(k) for k in ('prejoin_retry','recovery_resolution','partial_local_resolution'))
+    if (original.get('engine_schema_version') != 2 or not _permitted_origin(original, phase)
             or original['computer'].get('exists') is not False or original['computer'].get('objects') != []
             or original['observed'].get('domain') != '' or original['observed'].get('trust') is not False
             or original['observed'].get('sssd') is not False or original['observed'].get('computer_identity') is not None
@@ -257,7 +271,7 @@ def validate_evidence(closed, fresh, *, mode):
             or not unresolved and (any(type(runtime[k]) is not int or runtime[k] <= 0 for k in ('uid', 'gid'))
                                    or type(runtime['home_exists']) is not bool or runtime['home_safe'] is not True)): raise denied()
     validate_native(partial['native'], original, fresh['boot_id'], mode,
-                    preflight=closed['result']['phase'] == 'preflight')
+                    preflight=closed['result']['phase'] in ('preflight','upgrade'))
     return fresh
 
 
@@ -321,7 +335,7 @@ class PartialLocalObserver:
                 or facts['machine']['uuid'] != machine.uuid or facts['machine']['hostname'] != machine.hostname
                 or facts['machine']['os_id'] != 'alt-kworkstation-11' or facts['user']['login'] != user['login']
                 or (facts['user']['uid'] is not None and facts['user']['home_safe'] is not True)): raise denied()
-        preflight = closed['result']['phase'] == 'preflight'
+        preflight = closed['result']['phase'] in ('preflight','upgrade')
         request = {'schema_version': 2 if preflight else 1, 'uuid': machine.uuid, 'hostname': machine.hostname,
                    'domain': control_module('ad_directory').DOMAIN, 'workgroup': original['request']['workgroup']}
         native = self.target_probe(machine, request)

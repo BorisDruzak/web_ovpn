@@ -112,7 +112,7 @@ class MaintenanceCoverage(MaintenanceReview):
         covered = []
         # Only a single, live-verified preflight failure can anchor this
         # maintenance scope. Every older capsule and lease stays in the ledger.
-        anchors = [v for v in closed if v['result']['phase'] == 'preflight']
+        anchors = [v for v in closed if v['result']['phase'] in ('preflight', 'upgrade')]
         anchor = repository.get(anchors[0]['job_id']) if len(anchors) == 1 else None
         for value in closed:
             mode, fresh = self._coverage_evidence(repository.get(value['job_id']), value, anchor)

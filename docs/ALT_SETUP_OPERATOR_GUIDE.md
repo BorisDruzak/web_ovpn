@@ -134,6 +134,11 @@ review with one such live preflight can cover older unrelated closed failures
 by their complete local history under the same six-hour and identity checks as
 queue admission. Every lease and job remains covered. No old job is retried.
 
+If that successor stops at the package compatibility check before any upgrade
+transaction, a new plan can follow only this ordered pair of failures. The
+controller revalidates the original clock failure, its sealed files, review,
+identity and both reservation pairs. A third failure has no automatic continuation.
+
 Controller source repair for this closed prejoin failure uses complete-set
 `maintenance-plan --all-closed` with schema-2 `prejoin_local` coverage after the
 matching backup validators are installed. That receipt permits controller

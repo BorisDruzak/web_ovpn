@@ -134,6 +134,25 @@ def package_info(path):
     return tuple(parts)
 
 
+def _clean_upgrade(call, names):
+    """Resolve the download plan without running ALT's RPM ordering simulator.
+
+    Only for a completely absent pair. Inspect the package lists as well as
+    URIs, since a cached RPM need not have an outgoing download URI.
+    """
+    result = call(['/usr/bin/apt-get', '--print-uris', '--download-only', '-y',
+                   '-o', 'Debug::NoLocking=true', 'dist-upgrade'])
+    summary = (r'^\d+ upgraded, \d+ newly installed, (?:\d+ replaced, )?'
+               r'\d+ removed and \d+ not upgraded\.$')
+    if (result.returncode or result.stderr.strip()
+            or len(re.findall(summary, result.stdout, re.MULTILINE)) != 1
+            or not result.stdout.startswith('Reading Package Lists...\nBuilding Dependency Tree...\n')):
+        raise ValueError('upgrade_resolution_unavailable')
+    if any(name in result.stdout.lower() for name in names):
+        raise ValueError('upgrade_resolution_ambiguous')
+    return {}
+
+
 def check_upgrade(*, run=subprocess.run, prerequisites=('gpupdate', 'alterator-gpupdate')):
     """Predict the policy-client pair without downloading or changing packages.
 
@@ -157,7 +176,8 @@ def check_upgrade(*, run=subprocess.run, prerequisites=('gpupdate', 'alterator-g
 
     for name in names:
         result = call(['/usr/bin/rpm', '-q', '--qf', '%{NAME}|%{EPOCH}|%{VERSION}-%{RELEASE}\n', name])
-        if result.returncode == 1 and result.stdout.strip() == f'package {name} is not installed':
+        missing = f'package {name} is not installed'
+        if result.returncode == 1 and (result.stdout.strip(), result.stderr.strip()) in ((missing, ''), ('', missing)):
             continue
         match = re.fullmatch(re.escape(name) + r'\|([^|\r\n]+)\|([^\s|]+)\n?', result.stdout)
         if result.returncode or not match:
@@ -201,7 +221,7 @@ def check_upgrade(*, run=subprocess.run, prerequisites=('gpupdate', 'alterator-g
             raise ValueError('upgrade_resolution_ambiguous')
         return proposed
 
-    first = simulate(['dist-upgrade'])
+    first = simulate(['dist-upgrade']) if versions else _clean_upgrade(call, names)
     versions.update(first)
     # Validate the first transition independently. A later forecast must never
     # erase evidence that dist-upgrade itself selected an unsupported pair.

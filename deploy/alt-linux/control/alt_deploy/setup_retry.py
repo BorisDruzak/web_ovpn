@@ -72,7 +72,19 @@ def reviewed_full_runs(settings, payload):
         return set()
     run_id = proof['failed_run_id']
     run = private_read(settings.state_root/'setup-runs'/(run_id+'.json'), owner_uid=service_uid(settings))
-    return {run_id, run['configuration_run_id']}
+    runs = {run_id, run['configuration_run_id']}
+    if payload.get('prejoin_retry') and (payload.get('existing_assignment') or {}).get('revision') == 2:
+        # Only the two sealed runs of the immediately preceding NTP failure
+        # can accompany the upgrade failure. Never group reservations by host.
+        prior = SetupJobRepository(settings).get(payload['predecessor_job']['job_id'])
+        plan = prior.request['plan']
+        previous = plan['payload']['prejoin_retry']
+        if (prior.machine_uuid != payload['machine']['uuid'] or run['plan_sha256'] != plan['sha256']
+                or run['result']['phase'] != 'upgrade' or not validate_predecessor(settings, plan)
+                or plan['payload']['existing_assignment']['revision'] != 1):
+            raise fail('setup_retry_not_permitted', 'Invalid pre-join predecessor chain')
+        runs.update((previous['failed_run_id'], previous['configuration_run_id']))
+    return runs
 
 
 def reviewed_legacy_runs(settings):

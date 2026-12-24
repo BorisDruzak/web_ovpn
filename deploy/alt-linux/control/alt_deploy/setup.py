@@ -429,7 +429,8 @@ class SetupService:
         from .setup_jobs import legacy_setup_execution
         predecessors = []
         if current.get('prejoin_retry'):
-            predecessors = [current['prejoin_retry']['failed_run_id'], current['prejoin_retry']['configuration_run_id']]
+            from .setup_retry import reviewed_full_runs
+            predecessors = sorted(reviewed_full_runs(self.settings, current))
         elif current.get('recovery_resolution'):
             failed_id = current['recovery_resolution']['failed_run_id']
             predecessors = [failed_id, self.status(failed_id)['configuration_run_id']]

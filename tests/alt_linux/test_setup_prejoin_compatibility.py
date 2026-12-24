@@ -43,9 +43,11 @@ def prejoin(component_service, monkeypatch, request):
     current = dict(uuid=UUID, hostname=machine.hostname, domain='', trust=False,
                    sssd=False, user_lookup=False, local_duplicate=False,
                    home_exists=False, computer_identity=None)
+    joined_probe, joined_directory = setup.probe, setup.directory.computer
     setup.probe = lambda *args: copy.deepcopy(current)
     setup.directory.computer = lambda hostname: dict(hostname=hostname, exists=False, objects=[])
     setup.prerequisites = lambda request: dict(ready=True, directory_uri='ldap://dc.sosnadmin.local')
+    joined_facts = copy.deepcopy(facts)
     facts['user'].update(uid=None, gid=None, home_exists=False, home_safe=False)
     facts['components']['domain.ready']['checks']['ready'] = False
     setup, jobs, engine, worker, _ = full_fixture(component_service, monkeypatch)
@@ -63,7 +65,7 @@ def prejoin(component_service, monkeypatch, request):
                 verification={'group_policy': False}, error={'code':'configure_critical_phase_failed',
                 'class':'fatal-invariant', 'safe_message':'Synthetic prejoin compatibility failure'}))
             (root/'ansible.log').write_text('Protected callback only\n'); (root/'ansible.log').chmod(0o600)
-            job = next(j for j in jobs.list() if j.machine_uuid == UUID)
+            job = next(j for j in jobs.list() if j.machine_uuid == UUID and j.state == 'running')
             events = SetupEventStore(setup.settings, clock=setup.clock)
             rows = [('task-upgrade', 'download' if early else 'transaction', 'task_ok', not early),
                     (assertion, phase, 'task_start', False), (assertion, phase, 'task_failed', False)]
@@ -89,6 +91,22 @@ def prejoin(component_service, monkeypatch, request):
     machine.active_job = dict(schema_version=2, kind='setup', job_id=job.job_id,
         state='unknown_requires_review', machine_uuid=UUID, plan_sha256=job.status['plan_sha256'])
     setup.planner.start = original_start
+
+    def fail_upgrade_next():
+        nonlocal phase, early, assertion, config_id
+        phase, early, assertion, config_id = 'upgrade', True, 'task-3be8f8abf2e42bb2', 'b'*32
+        setup.planner.start = fail_before_join
+
+    setup.fail_upgrade_next = fail_upgrade_next
+
+    def finish_join(*args, **kwargs):
+        result = original_start(*args, **kwargs)
+        setup.probe, setup.directory.computer = joined_probe, joined_directory
+        facts.clear()
+        facts.update(joined_facts)
+        return result
+
+    setup.finish_join = finish_join
     setup.retry_probe = lambda *args: dict(uuid=UUID, hostname=machine.hostname,
                                            credentials_absent=True, processes_absent=True)
     native = native_facts(machine)
@@ -302,3 +320,31 @@ def test_ntp_retry_requires_exact_readonly_history_and_live_recovery(prejoin, mo
     with pytest.raises(ControlError):
         setup.plan(UUID, user['login'], OU, 'office-standard-v1')
     assert len(jobs.list()) == 1
+
+
+@pytest.mark.parametrize('prejoin', ['ntp'], indirect=True)
+@pytest.mark.parametrize('tamper', [False, True])
+def test_upgrade_failure_after_ntp_requires_both_intact_histories(prejoin, monkeypatch, tamper):
+    inject_bridge(monkeypatch, prejoin)
+    setup, jobs, first, machine, user, *_ = prejoin
+    worker = prejoin[11]
+    setup.fail_upgrade_next()
+    plan = setup.plan(UUID, user['login'], OU, 'office-standard-v1')
+    second_id = setup.apply(plan['plan_id'], plan['sha256'], detach=True)['job_id']
+    assert worker.run_once()['status'] == 'unknown_requires_review'
+    second = jobs.get(second_id)
+    machine.active_job.update(job_id=second_id, plan_sha256=second.status['plan_sha256'])
+    setup.planner.start = setup.finish_join
+    if tamper:
+        log = setup.settings.state_root/'configure-runs'/('e'*32)/'ansible.log'
+        log.write_bytes(log.read_bytes()+b' ')
+        with pytest.raises(ControlError):
+            setup.plan(UUID, user['login'], OU, 'office-standard-v1')
+        return
+    plan = setup.plan(UUID, user['login'], OU, 'office-standard-v1')
+    assert plan['payload']['predecessor_job']['job_id'] == second_id
+    third = setup.apply(plan['plan_id'], plan['sha256'], detach=True)
+    assert third['state'] == 'queued'
+    assert worker.run_once()['status'] == 'waiting_reboot', private_read(jobs.get(third['job_id']).job_dir/'execution.json')
+    assert jobs.get(first.job_id).state == 'unknown_requires_review'
+    assert jobs.get(second_id).state == 'unknown_requires_review'

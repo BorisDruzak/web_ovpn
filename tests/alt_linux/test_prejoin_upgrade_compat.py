@@ -8,6 +8,9 @@ import yaml
 
 from test_gpupdate_compat import helper
 
+EMPTY_PLAN = ('Reading Package Lists...\nBuilding Dependency Tree...\n'
+              '0 upgraded, 0 newly installed, 0 removed and 0 not upgraded.\n')
+
 
 def resolver(installed=None, upgrade='', install='', *, fail=None, epoch='0'):
     installed = installed if installed is not None else {'gpupdate': '0.16.1-alt1', 'gpoa-lib': '0.16.1-alt1'}
@@ -20,6 +23,10 @@ def resolver(installed=None, upgrade='', install='', *, fail=None, epoch='0'):
             value = installed.get(name)
             return subprocess.CompletedProcess(argv, 0 if value else 1,
                 f'{name}|{epoch}|{value}\n' if value else f'package {name} is not installed\n', '')
+        if '--print-uris' in argv:
+            assert '--download-only' in argv
+            assert argv[-1] == 'dist-upgrade'
+            return subprocess.CompletedProcess(argv, 0, upgrade or EMPTY_PLAN, '')
         assert '--simulate' in argv and 'Debug::NoLocking=true' in argv
         assert kwargs['timeout'] <= 120 and kwargs['env']['LC_ALL'] == 'C'
         if fail == 'timeout':
@@ -27,6 +34,38 @@ def resolver(installed=None, upgrade='', install='', *, fail=None, epoch='0'):
         return subprocess.CompletedProcess(argv, 100 if fail else 0,
             upgrade if 'dist-upgrade' in argv else install, '')
     return run, calls
+
+
+@pytest.mark.parametrize('extra', ['', 'database error', 'package gpupdate is not installed'])
+def test_alt_rpm_absence_on_stderr_requires_unambiguous_result(extra):
+    simulate, calls = resolver(installed={}, install=(
+        'Inst gpupdate (0.16.4-alt1:p11+123 ALT)\nInst gpoa-lib (0.16.4-alt1:p11+123 ALT)\n'))
+
+    def run(argv, **kwargs):
+        response = simulate(argv, **kwargs)
+        if argv[0].endswith('/rpm'):
+            response.stderr, response.stdout = response.stdout, extra
+        return response
+
+    check = helper().check_upgrade
+    if extra:
+        with pytest.raises(ValueError, match='upgrade_resolution_unavailable'):
+            check(run=run)
+        assert len(calls) == 1
+    else:
+        assert check(run=run)['status'] == 'compatible'
+        assert '--print-uris' in calls[2]
+        assert '--simulate' in calls[3]
+
+
+@pytest.mark.parametrize('bad_plan', ['incomplete', EMPTY_PLAN*2, EMPTY_PLAN+'  gpupdate\n',
+                                      EMPTY_PLAN+'repo/gpoa-lib-0.18.rpm\n'])
+def test_missing_pair_rejects_unknown_or_overlapping_download_plan(bad_plan):
+    run, calls = resolver(installed={}, upgrade=bad_plan)
+    check = helper().check_upgrade
+    with pytest.raises(ValueError):
+        check(run=run)
+    assert len(calls) == 3
 
 
 def test_future_version_is_checked_instead_of_current_supported_version():
