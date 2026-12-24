@@ -775,6 +775,44 @@ def query_dns(server,name,type_):
     except Exception:raise DnsError('final_dns_lookup_failed') from None
 
 
+def _local_accounts(root, name, size):
+    data,_=read(inside(root,'/etc/'+name),root)
+    rows=[line.split(':') for line in data.decode().splitlines() if line and not line.startswith('#')]
+    if not rows or any(len(row)!=size or not row[2].isdecimal() for row in rows):
+        raise ValueError
+    return rows
+
+
+def _sssd_keytab_group(root, gid):
+    groups=_local_accounts(root,'group',4)
+    matches=[row for row in groups if row[0]=='_keytab' or int(row[2])==gid]
+    if len(matches)!=1:
+        return False
+    name,_,number,members=matches[0]
+    if name!='_keytab' or int(number)!=gid or members!='_sssd':
+        return False
+    users=_local_accounts(root,'passwd',7)
+    return (sum(row[0]=='_sssd' for row in users)==1
+            and all(row[3].isdecimal() and int(row[3])!=gid for row in users))
+
+
+def machine_keytab(root):
+    """Keep the private-file check strict except for ALT's local SSSD reader."""
+    path=inside(root,'/etc/krb5.keytab')
+    try:
+        info=path.lstat()
+        shared=stat.S_IMODE(info.st_mode)==0o640
+        if shared and ('system.posix_acl_access' in os.listxattr(path,follow_symlinks=False)
+                       or not _sssd_keytab_group(root,info.st_gid)):
+            raise ValueError
+        _,opened=read(path,root,private=not shared)
+        if file_identity(info)!=file_identity(opened):
+            raise ValueError
+        return path
+    except (OSError,ValueError):
+        raise DnsError('final_dns_ownership_unverified') from None
+
+
 def verify_dns(snapshot,*,phase,request,root=Path('/'),call=run):
     """No keytab/ticket bytes or arbitrary command output escape this function."""
     root=Path(root);deadline=time.monotonic()+35;controllers=set()
@@ -804,7 +842,7 @@ def verify_dns(snapshot,*,phase,request,root=Path('/'),call=run):
     except DnsError:raise
     except Exception:raise DnsError('final_dns_lookup_failed') from None
     try:
-        keytab=inside(root,'/etc/krb5.keytab');read(keytab,root,private=True)
+        keytab=machine_keytab(root)
         rc,text=call(['klist','-k',str(keytab)],timeout=5)
         if rc:raise ValueError
         expected=request['hostname'].upper()+'$@SOSNADMIN.LOCAL'

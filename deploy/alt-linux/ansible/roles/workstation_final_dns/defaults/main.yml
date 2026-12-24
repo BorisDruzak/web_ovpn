@@ -1,2 +1,4 @@
 ---
-final_dns_previous_helper_sha256: []
+# Exact published helper before the ALT SSSD keytab compatibility change.
+final_dns_previous_helper_sha256:
+  - "2defc882c2c4d679fc2bbb07435ec1fc0418fa48cc4f8151430c7e48de0d7acf"

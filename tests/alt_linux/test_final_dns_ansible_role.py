@@ -38,7 +38,7 @@ def test_real_role_preserves_phase_guards_and_never_logs_private_output(tmp_path
         'final_hostname':'alt-test-pc1','alt_setup_workflow_context':context,
         'alt_setup_final_dns_request':{'schema_version':1,'machine_uuid':UUID,'hostname':'alt-test-pc1','servers':['192.0.2.53']},
         'alt_setup_final_dns_readiness':{'status':'ok','helper_sha256':sha,'observation':observation},
-        'final_dns_helper_program':program,'final_dns_previous_helper_sha256':[]}
+        'final_dns_helper_program':program,**yaml.safe_load((ROLE/'defaults/main.yml').read_text())}
     installed=tmp_path/'usr/local/libexec/alt-workstation-final-dns';installed.parent.mkdir(parents=True)
     if case=='foreign_helper':installed.write_text('FOREIGN-DO-NOT-OVERWRITE');installed.chmod(0o700)
     tasks=[t for t in yaml.safe_load((ROLE/'tasks/main.yml').read_text()) if t['name']!='Render the fixed published final DNS helper']

@@ -1,6 +1,7 @@
 """Bounded DNS wire parsing and protected machine-ticket verification."""
 import socket
 import struct
+import os
 
 import pytest
 
@@ -38,11 +39,15 @@ def test_dns_wire_reply_binds_question_type_transaction_and_server(monkeypatch,b
     assert calls==[('192.0.2.53',53)]
 
 
-@pytest.mark.parametrize('fault',[None,'srv','controller','external','ticket','keytab'])
+@pytest.mark.parametrize('fault',[None,'srv','controller','external','ticket','keytab','alt_sssd'])
 def test_verification_checks_dns_discovery_addresses_and_real_machine_keytab(network,monkeypatch,fault):
     m=helper();f=network;value=m.observe(f['request'],root=f['root'],call=f['call'])
     keytab=f['put']('etc/krb5.keytab','SYNTHETIC-PRIVATE-KEYTAB',0o600)
     if fault=='keytab':keytab.chmod(0o666)
+    if fault=='alt_sssd':
+        keytab.chmod(0o640)
+        f['put']('etc/group',f'_keytab:x:{keytab.stat().st_gid}:_sssd\n')
+        f['put']('etc/passwd',f'_sssd:x:969:{keytab.stat().st_gid+1}::/:/dev/null\n')
     trace=[]
     def query(server,domain,type_):
         trace.append(('dns',server,domain,type_))
@@ -65,10 +70,35 @@ def test_verification_checks_dns_discovery_addresses_and_real_machine_keytab(net
         if args[:2]==['getent','ahosts']:
             return (2,'') if fault=='controller' else (0,'192.0.2.11 STREAM '+args[-1]+'\n')
         raise AssertionError(args)
-    if fault:
+    if fault and fault!='alt_sssd':
         with pytest.raises(m.DnsError) as caught:m.verify_dns(value,phase='after',request=f['request'],root=f['root'],call=call)
         assert 'SENTINEL' not in str(caught.value)
     else:
         m.verify_dns(value,phase='after',request=f['request'],root=f['root'],call=call)
         assert any(t[0]=='command' and t[1][0]=='kinit' for t in trace)
     assert not list((f['root']/'run').glob('alt-final-dns-*'))
+
+
+@pytest.mark.parametrize('fault', ['wrong_group', 'extra_member', 'wrong_gid', 'primary',
+                                   'duplicate_gid', 'acl', 'world', 'symlink', 'hardlink'])
+def test_shared_machine_keytab_requires_exclusive_local_sssd_group(network,monkeypatch,fault):
+    module=helper()
+    keytab=network['put']('etc/krb5.keytab','synthetic',0o640)
+    gid=keytab.stat().st_gid
+    group=f'_keytab:x:{gid}:_sssd\n'
+    if fault=='wrong_group':group=group.replace('_keytab','staff')
+    if fault=='extra_member':group=group.replace('_sssd','_sssd,other')
+    if fault=='wrong_gid':group=f'_keytab:x:{gid+1}:_sssd\n'
+    if fault=='duplicate_gid':group+=f'other:x:{gid}:\n'
+    network['put']('etc/group',group)
+    users=f'_sssd:x:969:{gid+1}::/:/dev/null\n'
+    if fault=='primary':users+=f'other:x:1010:{gid}::/:/bin/bash\n'
+    network['put']('etc/passwd',users)
+    if fault=='acl':monkeypatch.setattr(os,'listxattr',lambda *a,**kw:['system.posix_acl_access'])
+    if fault=='world':keytab.chmod(0o644)
+    if fault=='hardlink':os.link(keytab,keytab.with_suffix('.copy'))
+    if fault=='symlink':
+        target=keytab.rename(keytab.with_suffix('.target'))
+        keytab.symlink_to(target)
+    with pytest.raises(module.DnsError):
+        module.machine_keytab(network['root'])
