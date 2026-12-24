@@ -29,7 +29,7 @@ def validate_payload(payload):
                 or not re.fullmatch('setup-run-[0-9a-f]{32}', record['failed_run_id'])
                 or not re.fullmatch('[0-9a-f]{32}', record['configuration_run_id'])
                 or not re.fullmatch('[0-9a-f]{64}', record['history_sha256'])
-                or record['mode'] not in ('joined', 'partial_ad', 'prejoin_local') or len(record['lease_ids']) != 2
+                or record['mode'] not in ('joined', 'partial_ad', 'prejoin_local', 'foreign_history') or len(record['lease_ids']) != 2
                 or any(not re.fullmatch('[0-9a-f]{32}', identifier) for identifier in record['lease_ids'])
                 or record['lease_ids'] != sorted(set(record['lease_ids'])) or not isinstance(record['evidence'], dict)): raise denied()
         leases += record['lease_ids']
@@ -85,20 +85,37 @@ class MaintenanceCoverage(MaintenanceReview):
                 history[name] = sha
         return history
 
+    def _coverage_evidence(self, job, value, anchor):
+        if anchor is not None and job.job_id != anchor.job_id:
+            from .setup_queue_review import QueueAdmissionReview
+            proof = QueueAdmissionReview(self.settings, clock=self.clock).foreign_history(job, anchor)
+            if proof is not None:
+                if proof['history_sha256'] != value['history_sha256'] or proof['lease_ids'] != value['lease_ids']:
+                    raise denied()
+                return 'foreign_history', dict(proof, anchor_job_id=anchor.job_id)
+        fresh = self.observer(job)
+        if 'partial_local' in fresh:
+            mode = fresh['partial_local']['mode']
+            if mode not in ('partial_ad','prejoin_local'): raise denied()
+            validate_evidence(value, fresh, mode=mode)
+        else:
+            mode = 'joined'
+            self._validate_joined(value['original'], fresh)
+        if anchor is not None and job.job_id == anchor.job_id and mode != 'prejoin_local':
+            raise denied()
+        return mode, fresh
+
     def _snapshot_all(self):
         repository, closed, leases = self._discover()
         history = self._history(closed)
         validators = self._validators()
         covered = []
+        # Only a single, live-verified preflight failure can anchor this
+        # maintenance scope. Every older capsule and lease stays in the ledger.
+        anchors = [v for v in closed if v['result']['phase'] == 'preflight']
+        anchor = repository.get(anchors[0]['job_id']) if len(anchors) == 1 else None
         for value in closed:
-            fresh = self.observer(repository.get(value['job_id']))
-            if 'partial_local' in fresh:
-                mode = fresh['partial_local']['mode']
-                if mode not in ('partial_ad','prejoin_local'): raise denied()
-                validate_evidence(value, fresh, mode=mode)
-            else:
-                mode = 'joined'
-                self._validate_joined(value['original'], fresh)
+            mode, fresh = self._coverage_evidence(repository.get(value['job_id']), value, anchor)
             covered.append({k: value[k] for k in ('job_id', 'failed_run_id', 'configuration_run_id', 'history_sha256', 'lease_ids')}
                            | {'mode': mode, 'evidence': fresh})
         _, after, after_leases = self._discover()

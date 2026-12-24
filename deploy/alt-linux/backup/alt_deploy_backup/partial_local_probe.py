@@ -9,6 +9,7 @@ import subprocess
 import uuid
 
 LIMIT = 2*1024*1024
+RPM = '/usr/bin/rpm'
 PAM = {'system-auth': ('system-auth-local', 'system-auth-sss'),
        'system-auth-use_first_pass': ('system-auth-use_first_pass-local', 'system-auth-use_first_pass-sss'),
        'system-policy': ('system-policy-local', 'system-policy-remote')}
@@ -17,7 +18,7 @@ AUTH_FILES = ('/etc/nsswitch.conf', '/etc/samba/smb.conf', '/etc/sssd/sssd.conf'
 TOOLS = ('/usr/sbin/system-auth', '/usr/sbin/control', '/etc/control.d/functions',
          '/etc/control.d/facilities/system-auth', '/bin/alterator-datetime-functions',
          '/bin/shell-config', '/bin/shell-ini-config', '/bin/shell-quote', '/bin/shell-error',
-         '/usr/sbin/service', '/usr/sbin/chkconfig', '/bin/systemctl', '/usr/bin/rpm',
+         '/usr/sbin/service', '/usr/sbin/chkconfig', '/bin/systemctl', RPM,
          '/usr/bin/sudo', '/bin/hostname', '/usr/bin/timedatectl')
 
 
@@ -25,7 +26,7 @@ def collect(request, *, root=Path('/'), owner=0):
     root = Path(root)
     account_owners = {}
     if (set(request) != {'schema_version', 'uuid', 'hostname', 'domain', 'workgroup'}
-            or type(request['schema_version']) is not int or request['schema_version'] != 1
+            or type(request['schema_version']) is not int or request['schema_version'] not in (1, 2)
             or str(uuid.UUID(request['uuid'])) != request['uuid']
             or not re.fullmatch('[a-z][a-z0-9-]{0,14}', request['hostname'])
             or not re.fullmatch('[a-z0-9]+(?:[.-][a-z0-9]+)*', request['domain'])
@@ -94,7 +95,8 @@ def collect(request, *, root=Path('/'), owner=0):
         path = '/etc/pam.d/'+name
         files[path] = read(path, link=True)[0]
         for template in templates:
-            files['/etc/pam.d/'+template] = read('/etc/pam.d/'+template)[0]
+            optional = request['schema_version'] == 2 and template.endswith('-sss')
+            files['/etc/pam.d/'+template] = read('/etc/pam.d/'+template, optional=optional)[0]
 
     def run(path, *args, allowed=(0,)):
         result = subprocess.run([str(safe(path)), *args], capture_output=True, text=True,
@@ -145,7 +147,12 @@ def collect(request, *, root=Path('/'), owner=0):
                 path = '/usr'+path
             files[path] = read(path, optional=True)[0]
         files['/etc/rc.d/init.d/'+name] = read('/etc/rc.d/init.d/'+name, optional=True)[0]
-    goa = run('/usr/bin/rpm', '-q', 'gnome-online-accounts', '--qf', '%{NAME}\n', allowed=(0, 1))
+    if request['schema_version'] == 2 and services['sssd']['load_state'] == 'not-found':
+        rpm = run(RPM, '-q', 'sssd', '--qf', '%{NAME}\n', allowed=(1,))
+        if rpm.stdout or rpm.stderr.strip() != 'package sssd is not installed':
+            raise ValueError('Ambiguous SSSD absence')
+        services['sssd']['package_absent'] = True
+    goa = run(RPM, '-q', 'gnome-online-accounts', '--qf', '%{NAME}\n', allowed=(0, 1))
     if goa.returncode == 1 and goa.stdout.strip(): raise ValueError('Ambiguous GOA absence')
     meta, data = read('/etc/passwd')
     accounts = {'/etc/passwd': meta}

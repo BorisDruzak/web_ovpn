@@ -125,6 +125,15 @@ planning, submission and worker preflight. A changed result, another failed task
 any join event or unsafe current state denies continuation. The old UNKNOWN,
 claims and reservations remain retained; only a fresh one-use successor executes.
 
+An NTP failure in the initial preflight can also use this continuation. It
+requires the exact read-only prologue, manual time check failure and rescue
+sequence. Correct time synchronization on the registered PC first. The native
+observer rechecks clock, local authentication, package health and directory
+absence before a new plan, submission and worker admission. A maintenance
+review with one such live preflight can cover older unrelated closed failures
+by their complete local history under the same six-hour and identity checks as
+queue admission. Every lease and job remains covered. No old job is retried.
+
 Controller source repair for this closed prejoin failure uses complete-set
 `maintenance-plan --all-closed` with schema-2 `prejoin_local` coverage after the
 matching backup validators are installed. That receipt permits controller

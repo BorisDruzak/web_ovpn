@@ -8,8 +8,11 @@ import shlex
 
 from .setup_compat import control_module
 
+DOMAIN_READY = 'domain.ready'
+SYSTEM_AUTH = '/usr/sbin/system-auth'
+ALT_11_AUTH = 'b73314aae70209d4ba9b89cc22c382143cc5f55a13fc7ce66ec3b93c1d203c18'
 NATIVE_HASHES = {
-    '/usr/sbin/system-auth': '0dbec9740439e08770c97f08d4a39535787d499538ac8b1b497f0e14627d7d9e',
+    SYSTEM_AUTH: '0dbec9740439e08770c97f08d4a39535787d499538ac8b1b497f0e14627d7d9e',
     '/usr/sbin/control': '261d22ad03856fa8b6a041725e861dc80f7984be40163563393ce442687a9cd5',
     '/etc/control.d/facilities/system-auth': 'd3bf62ddaab8cf5d94f2341c4c4788b60a1cf81795dc81cbc51e81f6d5a87ef0',
     '/etc/control.d/functions': '662e9d26db9443d7cff29cebf6681ccfb74f6b387ccea9d62195f6ed939f96ae'}
@@ -26,6 +29,39 @@ def denied():
         'Partial local state, original identity or complete directory absence cannot be verified')
 
 
+# Fixed callback paths for the read-only setup prologue and the first seven
+# manual_preflight checks. A different task layout requires a fresh review.
+SETUP_PROLOGUE = (
+    'a02001b53aede56b', '54d81fdc3d993b10', '24a6b873509c4852', '58976148c48d1fe2',
+    '16cefc22981d0056', 'af6f466d5b33a557', '552c14cffa19fe45', '93b3e6cd5495544c',
+    '41d72c274552992c', 'df66124dc5280df7', 'aaceca57db640949', 'a73179392c553cc5',
+    '57fcd8538dc16a43', 'd9d462849fe37dc0', '07d4f110a11168f0', 'f351d25e6dfabed3',
+    '6d1613c15d62c524', 'c9c597a2ae402e6e')
+BEFORE_NTP = ('ee9a5de75fdb29ed', 'a41ed09f9eb69947', '45f978a50d7dc07f', '81107a185149e118',
+              'bca14023c843ed3b', '24ba0f78906fcb13', '0534827ee603aaba')
+NTP_CHECK = 'task-64d891e3b687f77f'  # manual_preflight/tasks/main.yml:48
+
+
+def _validate_ntp_failure(result, events, finalizers):
+    expected = [('component', 'apply', 'component_start', False, 'started')]
+    for stage, group in (('apply', SETUP_PROLOGUE), ('preflight', BEFORE_NTP)):
+        for task in group:
+            expected.extend([('task-'+task, stage, 'task_start', False, 'started'),
+                             ('task-'+task, stage, 'task_ok', False, 'ok')])
+    expected.extend([(NTP_CHECK, 'preflight', 'task_start', False, 'started'),
+                     (NTP_CHECK, 'preflight', 'task_failed', False, 'component_preflight_failed')])
+    for task in finalizers:
+        expected.append((task, 'apply', 'task_start', False, 'started'))
+        if task == finalizers[-1]:
+            expected.append((task, 'apply', 'task_failed', False, 'task_failed'))
+        else:
+            expected.append((task, 'apply', 'task_ok', task == finalizers[-2], 'ok'))
+    actual = [(e['task_id'], e['stage'], e['type'], e['changed'], e['code']) for e in events]
+    if (actual != expected or result.get('reboot_required') is not False
+            or any(e['component_id'] != DOMAIN_READY or e['component_version'] != 1 for e in events)):
+        raise denied()
+
+
 def validate_prejoin_compatibility(original, result, events):
     """Recognize only the complete failed compatibility gate before first join.
 
@@ -35,7 +71,7 @@ def validate_prejoin_compatibility(original, result, events):
     """
     early = result.get('phase') == 'upgrade'
     assertion = 'task-3be8f8abf2e42bb2' if early else 'task-5735ab09588eb5b5'
-    phase = 'upgrade' if early else 'network'
+    phase = result.get('phase')
     finalizers = ('task-3bff097f8cfb64be', 'task-55f514a300181b34',
                   'task-0df1c31dec416be0', 'task-aa008671aca81205')
     if (original.get('engine_schema_version') != 2 or original.get('existing_assignment') is not None
@@ -43,29 +79,31 @@ def validate_prejoin_compatibility(original, result, events):
             or original['computer'].get('exists') is not False or original['computer'].get('objects') != []
             or original['observed'].get('domain') != '' or original['observed'].get('trust') is not False
             or original['observed'].get('sssd') is not False or original['observed'].get('computer_identity') is not None
-            or result.get('status') != 'failed' or result.get('phase') != phase
+            or result.get('status') != 'failed' or phase not in ('preflight', 'upgrade', 'network')
             or (early and result.get('reboot_required') is not False)
             or result.get('recovered') is not False or result.get('retryable') is not False
             or result.get('components') != {} or result.get('verification',{}).get('group_policy') is not False
             or result.get('error',{}).get('code') != 'configure_critical_phase_failed'
             or not events or [e.get('sequence') for e in events] != list(range(1,len(events)+1))): raise denied()
+    if phase == 'preflight':
+        return _validate_ntp_failure(result, events, finalizers)
     tasks = [e for e in events if e['type'].startswith('task_')]
     if (any(e['stage']=='domain_join' or e['component_id'] not in
-            ('domain.ready','system.base','remote.vnc_policy','remote.krfb') for e in events)
+            (DOMAIN_READY,'system.base','remote.vnc_policy','remote.krfb') for e in events)
             or any(e['type']=='task_unreachable' for e in tasks)
             or (early and any(e['stage']=='transaction' for e in tasks))
             or not any(e['type']=='task_ok' and e['stage']==('download' if early else 'transaction')
                        for e in tasks)): raise denied()
     failures = [e for e in tasks if e['type']=='task_failed']
     if (len(failures)!=2 or failures[0]['task_id']!=assertion or failures[0]['stage']!=phase
-            or failures[0]['component_id']!='domain.ready' or failures[0]['changed'] is not False): raise denied()
+            or failures[0]['component_id']!=DOMAIN_READY or failures[0]['changed'] is not False): raise denied()
     suffix = [(assertion,'task_start',phase,False), (assertion,'task_failed',phase,False)]
     for task in finalizers:
         suffix += [(task,'task_start','apply',False),
                    (task,'task_failed' if task==finalizers[-1] else 'task_ok','apply',task==finalizers[-2])]
     tail = events[failures[0]['sequence']-2:]
     if ([(e['task_id'],e['type'],e['stage'],e['changed']) for e in tail] != suffix
-            or any(e['component_id']!='domain.ready' for e in tail)): raise denied()
+            or any(e['component_id']!=DOMAIN_READY for e in tail)): raise denied()
 
 
 class PrejoinCompatibilityHistory:
@@ -121,7 +159,26 @@ def target_observe(settings, machine, request):
     return json.loads(output)
 
 
-def validate_native(native, original, boot_id, mode):
+def _clean_install(native, mode, preflight):
+    if not preflight or mode != 'prejoin_local' or native['services']['sssd']['load_state'] != 'not-found':
+        return False
+    # Before the upgrade, an ALT K 11.2 image can lack SSSD entirely.
+    absent = ('/etc/pam.d/system-auth-sss', '/etc/pam.d/system-auth-use_first_pass-sss',
+              '/etc/sssd/sssd.conf', '/etc/rc.d/init.d/sssd')
+    service = native['services']['sssd']
+    if (service != {'load_state':'not-found', 'active_state':'inactive', 'unit_file_state':'',
+                    'drop_ins':[], 'fragment':None, 'package_absent':True}
+            or service['package_absent'] is not True
+            or any(native['files'].get(p) != {'present': False} for p in absent)):
+        raise denied()
+    for suffix in ('service', 'socket', 'timer'):
+        records = [v for k, v in native['files'].items() if k.endswith('/sssd.'+suffix)]
+        if records != [{'present': False}]:
+            raise denied()
+    return True
+
+
+def validate_native(native, original, boot_id, mode, *, preflight=False):
     domain = control_module('ad_directory').DOMAIN
     expected_domain = domain if mode == 'partial_ad' else ''
     scheme = 'ad' if mode == 'partial_ad' else 'local'
@@ -130,7 +187,9 @@ def validate_native(native, original, boot_id, mode):
             or native.get('auth_scheme') != scheme or native.get('domain') != expected_domain
             or native.get('clock_synchronized') is not True or native.get('goa') != {'installed': False}
             or not re.fullmatch('[0-9a-f]{64}', native.get('local_accounts_sha256', ''))): raise denied()
-    for path, sha in NATIVE_HASHES.items():
+    clean = _clean_install(native, mode, preflight)
+    tools = {**NATIVE_HASHES, SYSTEM_AUTH: ALT_11_AUTH} if clean else NATIVE_HASHES
+    for path, sha in tools.items():
         record = native.get('tools', {}).get(path, {})
         if (record.get('present') is not True or record.get('kind') != 'file' or record.get('sha256') != sha
                 or record.get('uid') != 0 or record.get('gid') != 0 or record.get('mode') != 0o755): raise denied()
@@ -153,6 +212,8 @@ def validate_native(native, original, boot_id, mode):
             or any(type(admin.get(k)) is not int or admin[k] <= 0 for k in ('uid', 'gid'))): raise denied()
     if set(native.get('services', {})) != {'sssd', 'winbind'}: raise denied()
     for name, service in native['services'].items():
+        if clean and name == 'sssd':
+            continue
         if (service.get('load_state') != 'loaded' or service.get('active_state') != 'inactive'
                 or service.get('unit_file_state') != 'disabled' or service.get('drop_ins') != []): raise denied()
         hook = files.get('/etc/rc.d/init.d/'+name, {'present': False})
@@ -195,7 +256,8 @@ def validate_evidence(closed, fresh, *, mode):
     if (set(runtime) != {'login', 'uid', 'gid', 'home_exists', 'home_safe'} or runtime['login'] != original['user']['login']
             or not unresolved and (any(type(runtime[k]) is not int or runtime[k] <= 0 for k in ('uid', 'gid'))
                                    or type(runtime['home_exists']) is not bool or runtime['home_safe'] is not True)): raise denied()
-    validate_native(partial['native'], original, fresh['boot_id'], mode)
+    validate_native(partial['native'], original, fresh['boot_id'], mode,
+                    preflight=closed['result']['phase'] == 'preflight')
     return fresh
 
 
@@ -227,7 +289,7 @@ class PartialLocalObserver:
         # that the recorded failure really reached the protected join stage.
         events = [json.loads(raw) for path, raw in sorted(closed['files'].items()) if '/events/' in path]
         if mode=='prejoin_local': validate_prejoin_compatibility(original,closed['result'],events)
-        elif (closed['result']['phase']!='domain_join' or not any(event.get('component_id') == 'domain.ready'
+        elif (closed['result']['phase']!='domain_join' or not any(event.get('component_id') == DOMAIN_READY
                 and event.get('stage') == 'domain_join' for event in events)): raise denied()
         machine = self.setup.machines.resolve(original['machine']['uuid'])
         identity = {'uuid': machine.uuid, 'hostname': machine.hostname, 'ip': machine.ip,
@@ -259,10 +321,11 @@ class PartialLocalObserver:
                 or facts['machine']['uuid'] != machine.uuid or facts['machine']['hostname'] != machine.hostname
                 or facts['machine']['os_id'] != 'alt-kworkstation-11' or facts['user']['login'] != user['login']
                 or (facts['user']['uid'] is not None and facts['user']['home_safe'] is not True)): raise denied()
-        request = {'schema_version': 1, 'uuid': machine.uuid, 'hostname': machine.hostname,
+        preflight = closed['result']['phase'] == 'preflight'
+        request = {'schema_version': 2 if preflight else 1, 'uuid': machine.uuid, 'hostname': machine.hostname,
                    'domain': control_module('ad_directory').DOMAIN, 'workgroup': original['request']['workgroup']}
         native = self.target_probe(machine, request)
-        validate_native(native, original, facts['machine']['boot_id'], mode)
+        validate_native(native, original, facts['machine']['boot_id'], mode, preflight=preflight)
         fresh = {'machine': identity, 'user': user, 'ou_identity': ous[0], 'computer': computer,
             'observed': observed, 'ssh_binding': binding, 'package_manager': facts['package_manager'],
             'boot_id': facts['machine']['boot_id'], 'user_runtime': facts['user'],

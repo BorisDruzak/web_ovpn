@@ -21,10 +21,22 @@ FINALIZERS = ('task-3bff097f8cfb64be', 'task-55f514a300181b34',
               'task-0df1c31dec416be0', 'task-aa008671aca81205')
 
 
+def ntp_rows():
+    module = backend('setup_partial_observation')
+    rows = [('component', 'apply', 'component_start', False)]
+    for stage, group in (('apply', module.SETUP_PROLOGUE), ('preflight', module.BEFORE_NTP)):
+        for task in group:
+            rows.extend([('task-'+task, stage, kind, False) for kind in ('task_start', 'task_ok')])
+    rows.extend([('task-64d891e3b687f77f', 'preflight', kind, False) for kind in ('task_start','task_failed')])
+    return rows
+
+
 @pytest.fixture
 def prejoin(component_service, monkeypatch, request):
     early = getattr(request, 'param', None) == 'early_upgrade'
     phase = 'upgrade' if early else 'network'
+    if getattr(request, 'param', None) == 'ntp':
+        phase = 'preflight'
     assertion = 'task-3be8f8abf2e42bb2' if early else COMPAT
     _, setup, machine, user, facts, date, calls = component_service
     (setup.assignments.root/(UUID+'.json')).unlink()
@@ -47,7 +59,7 @@ def prejoin(component_service, monkeypatch, request):
             private_create(root/'request.json', request.to_dict())
             private_create(root/'result.json', dict(schema_version=1, machine_uuid=UUID,
                 hostname=machine.hostname, profile=request.profile, status='failed', phase=phase,
-                retryable=False, recovered=False, reboot_required=not early, components={},
+                retryable=False, recovered=False, reboot_required=phase == 'network', components={},
                 verification={'group_policy': False}, error={'code':'configure_critical_phase_failed',
                 'class':'fatal-invariant', 'safe_message':'Synthetic prejoin compatibility failure'}))
             (root/'ansible.log').write_text('Protected callback only\n'); (root/'ansible.log').chmod(0o600)
@@ -55,14 +67,19 @@ def prejoin(component_service, monkeypatch, request):
             events = SetupEventStore(setup.settings, clock=setup.clock)
             rows = [('task-upgrade', 'download' if early else 'transaction', 'task_ok', not early),
                     (assertion, phase, 'task_start', False), (assertion, phase, 'task_failed', False)]
+            if phase == 'preflight':
+                rows = ntp_rows()
             for task in FINALIZERS:
                 rows.extend([(task, 'apply', 'task_start', False),
                              (task, 'apply', 'task_failed' if task==FINALIZERS[-1] else 'task_ok',
                               task==FINALIZERS[-2])])
             for task, stage, kind, changed in rows:
+                code = {'component_start':'started','task_ok':'ok','task_start':'started','task_failed':'task_failed'}[kind]
+                if stage == 'preflight' and kind == 'task_failed':
+                    code = 'component_preflight_failed'
                 events.append(job.job_id, dict(schema_version=1, component_id='domain.ready',
                     component_version=1, stage=stage, task_id='task-'+'1'*16 if task=='task-upgrade' else task,
-                    type=kind, changed=changed, code={'task_ok':'ok','task_start':'started','task_failed':'task_failed'}[kind]))
+                    type=kind, changed=changed, code=code))
             raise ControlError('domain_join_failed', 'Synthetic failure', 7, {'run_id':config_id,'phase':phase})
     setup.planner.start = fail_before_join
     plan = setup.plan(UUID, user['login'], OU, 'office-standard-v1')
@@ -76,6 +93,15 @@ def prejoin(component_service, monkeypatch, request):
                                            credentials_absent=True, processes_absent=True)
     native = native_facts(machine)
     native.update(auth_scheme='local', domain='')
+    if phase == 'preflight':
+        module = backend('setup_partial_observation')
+        native['tools'][module.SYSTEM_AUTH]['sha256'] = module.ALT_11_AUTH
+        native['services']['sssd'] = dict(load_state='not-found', active_state='inactive',
+            unit_file_state='', fragment=None, drop_ins=[], package_absent=True)
+        for path in ('/etc/pam.d/system-auth-sss', '/etc/pam.d/system-auth-use_first_pass-sss',
+                     '/etc/sssd/sssd.conf', '/etc/rc.d/init.d/sssd', '/usr/lib/systemd/system/sssd.service',
+                     '/usr/lib/systemd/system/sssd.socket', '/usr/lib/systemd/system/sssd.timer'):
+            native['files'][path] = {'present': False}
     for name in ('system-auth','system-auth-use_first_pass','system-policy'):
         native['files']['/etc/pam.d/'+name]['target']=name+'-local'
     quiet = dict(uuid=UUID,hostname=machine.hostname,credentials_absent=True,processes_absent=True)
@@ -94,6 +120,7 @@ def inject_bridge(monkeypatch, prejoin):
         lambda settings: module.PrejoinCompatibilityHistory(settings, observer=prejoin[10]),raising=False)
 
 
+@pytest.mark.parametrize('prejoin', ['network','ntp'], indirect=True)
 def test_prejoin_local_maintenance_is_readonly_and_covers_exact_original_leases(prejoin):
     setup,jobs,job,*_ = prejoin
     module=backend('setup_partial_observation')
@@ -109,6 +136,7 @@ def test_prejoin_local_maintenance_is_readonly_and_covers_exact_original_leases(
     assert {p:p.read_bytes() for p in job.job_dir.rglob('*') if p.is_file()}==before
 
 
+@pytest.mark.parametrize('prejoin', ['network','ntp'], indirect=True)
 def test_new_identity_preserving_plan_seals_result_and_complete_journal(prejoin,monkeypatch):
     inject_bridge(monkeypatch,prejoin)
     setup,jobs,job,machine,user,*_=prejoin
@@ -238,7 +266,7 @@ def test_early_refusal_cannot_authorize_unproven_history_or_unsafe_live_state(pr
     assert len(jobs.list()) == 1
 
 
-@pytest.mark.parametrize('prejoin', ['early_upgrade'], indirect=True)
+@pytest.mark.parametrize('prejoin', ['early_upgrade','ntp'], indirect=True)
 def test_early_refusal_maintenance_uses_same_prejoin_observer(prejoin, monkeypatch):
     setup, jobs, old, *_ = prejoin
     review = backend('setup_maintenance_review')
@@ -246,3 +274,31 @@ def test_early_refusal_maintenance_uses_same_prejoin_observer(prejoin, monkeypat
     monkeypatch.setattr(backend('setup_partial_observation'), 'PartialLocalObserver', lambda *a: prejoin[10])
     fresh = review.coverage_observe(setup.settings, old)
     assert fresh['partial_local']['mode'] == 'prejoin_local'
+
+
+@pytest.mark.parametrize('prejoin', ['ntp'], indirect=True)
+@pytest.mark.parametrize('fault', ['clock', 'collision', 'join', 'other_task', 'changed', 'suffix', 'code',
+                                   'daemon', 'package', 'auth'])
+def test_ntp_retry_requires_exact_readonly_history_and_live_recovery(prejoin, monkeypatch, fault):
+    inject_bridge(monkeypatch, prejoin)
+    setup, jobs, old, _, user, *_ = prejoin
+    if fault == 'clock':
+        prejoin[7]['clock_synchronized'] = False
+    elif fault == 'collision':
+        prejoin[9]['matches'] = 1
+    elif fault == 'daemon':
+        prejoin[7]['files']['/etc/sssd/sssd.conf'] = {'present': True}
+    elif fault == 'package':
+        prejoin[7]['services']['sssd']['package_absent'] = False
+    elif fault == 'auth':
+        prejoin[7]['tools']['/usr/sbin/system-auth']['sha256'] = 'e'*64
+    else:
+        paths = sorted((old.job_dir/'events').glob('*.json'))
+        index, field, replacement = {
+            'join': (2, 'stage', 'domain_join'), 'other_task': (52, 'task_id', COMPAT),
+            'changed': (12, 'changed', True), 'suffix': (-1, 'task_id', COMPAT),
+            'code': (52, 'code', 'task_failed')}[fault]
+        private_replace(paths[index], {**private_read(paths[index]), field: replacement})
+    with pytest.raises(ControlError):
+        setup.plan(UUID, user['login'], OU, 'office-standard-v1')
+    assert len(jobs.list()) == 1

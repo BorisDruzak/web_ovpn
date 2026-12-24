@@ -69,6 +69,31 @@ def probe_module(native_fixture, monkeypatch):
     return module, root
 
 
+def test_missing_sssd_requires_preflight_probe_and_confirmed_package_absence(native_fixture, monkeypatch):
+    root, run = native_fixture
+    for name in ('system-auth-sss', 'system-auth-use_first_pass-sss'):
+        (root/'etc/pam.d'/name).unlink()
+        link = root/'etc/pam.d'/name.removesuffix('-sss')
+        link.unlink()
+        link.symlink_to(link.name+'-local')
+
+    def unconfigured(argv, **kwargs):
+        if 'sssd.service' in argv:
+            return SimpleNamespace(returncode=0, stderr='', stdout=(
+                'LoadState=not-found\nActiveState=inactive\nUnitFileState=\nFragmentPath=\nDropInPaths=\n'))
+        if 'sssd' in argv:
+            return SimpleNamespace(returncode=1, stderr='package sssd is not installed\n', stdout='')
+        return run(argv, **kwargs)
+
+    module, root = probe_module((root, unconfigured), monkeypatch)
+    owner = os.getuid()
+    with pytest.raises(ValueError):
+        module.collect(REQUEST, root=root, owner=owner)
+    facts = module.collect(dict(REQUEST, schema_version=2), root=root, owner=owner)
+    assert facts['services']['sssd']['package_absent'] is True
+    assert facts['files']['/etc/pam.d/system-auth-sss'] == {'present': False}
+
+
 def test_probe_never_writes_authentication_files(native_fixture, monkeypatch):
     module, root = probe_module(native_fixture, monkeypatch)
     before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
