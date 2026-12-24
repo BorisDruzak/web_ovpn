@@ -121,6 +121,8 @@ class WorkstationsClient:
                    '-o', 'PermitLocalCommand=no', '-o', 'ProxyCommand=none', '-l', user, '--', host, 'gateway']
         timeout = (310 if operation in ('plans.create', 'component_plans.create', 'plans.apply', 'jobs.verify') else
                    130 if operation == 'directory.snapshot' else 30 if operation in ('directory.search', 'directory.identity', 'jobs.cancel') else 15)
+        if operation == 'machines.list' and scope == 'read':
+            timeout = 45
         if self.deadline is not None:
             timeout = min(timeout, self.deadline - time.monotonic())
             if timeout <= 0:

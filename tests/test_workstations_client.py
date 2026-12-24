@@ -39,7 +39,26 @@ def test_transport_uses_strict_scoped_key_and_fixed_command(tmp_path):
     assert options['timeout'] <= 20
 
 
-def test_shared_deadline_clamps_requests_and_prevents_late_submission(tmp_path, monkeypatch):
+@pytest.mark.parametrize('operation,scope,expected', [
+    ('machines.list', 'read', 45),
+    ('machines.list', 'execute', 15),
+    ('status', 'read', 15),
+])
+def test_registry_read_has_a_separate_timeout(tmp_path, operation, scope, expected):
+    from app.workstations.client import WorkstationsClient
+
+    def run(command, **options):
+        assert options['timeout'] == expected
+        request = json.loads(options['input_data'])
+        return 0, json.dumps(dict(schema_version=1, request_id=request['request_id'], status='ok',
+                                  data={}, error_code=None)).encode(), b''
+
+    client = WorkstationsClient(configured(tmp_path), runner=run)
+    assert client.call(operation, {}, request_id=str(uuid.uuid4()), scope=scope) == {}
+
+
+@pytest.mark.parametrize('operation', ['directory.snapshot', 'machines.list'])
+def test_shared_deadline_clamps_requests_and_prevents_late_submission(tmp_path, monkeypatch, operation):
     from app.workstations import client as module
     current, calls = [100.0], []
     monkeypatch.setattr(module.time, 'monotonic', lambda: current[0])
@@ -48,7 +67,7 @@ def test_shared_deadline_clamps_requests_and_prevents_late_submission(tmp_path, 
         request = json.loads(options['input_data'])
         return 0, json.dumps(dict(schema_version=1, request_id=request['request_id'], status='ok', data={}, error_code=None)).encode(), b''
     client = module.WorkstationsClient(configured(tmp_path), runner=runner).with_deadline(110)
-    client.call('directory.snapshot', {}, request_id=str(uuid.uuid4()))
+    client.call(operation, {}, request_id=str(uuid.uuid4()))
     assert calls == [10]
     current[0] = 111
     with pytest.raises(module.WorkstationsTransportError) as exc:
@@ -104,7 +123,8 @@ def test_timeout_preserves_request_identity_and_uncertainty(tmp_path):
     assert 'private' not in str(exc.value)
 
 
-@pytest.mark.parametrize('raw', [b'not json', b'[]', b'{"schema_version":1,"schema_version":2}', b'x' * (20 * 1024 * 1024 + 1)])
+@pytest.mark.parametrize('raw', [b'not json', b'[]', b'{"schema_version":1,"schema_version":2}',
+                                 pytest.param(b'x' * (20 * 1024 * 1024 + 1), id='oversized-response')])
 def test_malformed_and_unbounded_responses_are_safe_errors(tmp_path, raw):
     from app.workstations.client import WorkstationsClient, WorkstationsTransportError
     with pytest.raises(WorkstationsTransportError):
