@@ -171,13 +171,18 @@ predicates and original history under the lifecycle lock. A home may be absent
 before first login. The finished job's idle worker daemon may remain alive.
 Unrelated work, unsafe state, drift, busy execution or expiry denies admission.
 
-A brief idle-worker lifecycle lock is awaited for at most five seconds within
-the current maintenance/queue-review request. This avoids restarting the whole
-operation for a short lock handoff. Lock identity and permissions are checked
-again after waiting, followed by all fresh admission checks. A long-held lock,
-active work, history drift or expired permission still denies; do not delete the
-lock or rewrite retained jobs to proceed. Idle lock polling does not rewrite
-already-correct directory/file permissions or invalidate a quiescent backup.
+Controller maintenance plans, confirmations and receipt checks wait up to
+180 seconds per lifecycle lock acquisition. An idle worker may be scanning
+the entire history when the installer requests `rehearse-status` or
+`rollout-complete`. The current request waits for the lock and then checks
+the file identity, permissions and fresh admission evidence. The installer
+does not repeat a mutation or extend a receipt. Queue reviews retain their
+five-second limit. A timeout, active work, history drift or expired permission
+still blocks admission. Never remove the lock or rewrite retained jobs.
+
+Install the matching private and shared validators together before creating
+a maintenance plan. A validator update changes the hashes bound to complete
+coverage. Create and confirm a fresh plan after updating the backup tool.
 
 Maintenance recognizes the same validated native `--after-job` predecessor links
 as ordinary backup admission. An interrupted component remains UNKNOWN in history

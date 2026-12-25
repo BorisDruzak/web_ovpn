@@ -1,18 +1,27 @@
 """Real FLOCK handoffs preserve protected review's freshness and identity checks."""
 from contextlib import contextmanager
 import copy
+from dataclasses import replace
 from datetime import timedelta
 import fcntl
 import multiprocessing
+import shutil
 import sys
+from threading import Timer
 import time
 
 import pytest
 
 from alt_deploy.errors import ControlError
+from alt_deploy.setup_plans import private_read, private_replace
 from alt_deploy_backup import setup_maintenance_review as module
+from alt_deploy_backup.cli import _dispatch
+from alt_deploy_backup.errors import BackupError
+from alt_deploy_backup.guard import GuardState
+from support.backup_restore_sandbox import BackupSandbox
 from test_component_catalog import project
 from test_component_setup import component_service
+from test_setup_maintenance_coverage import coverage, mixed
 from test_setup_maintenance_review import stopped, service
 
 
@@ -85,7 +94,7 @@ def test_review_completes_after_brief_idle_lock_handoff(stopped, operation):
 
 def test_persistent_holder_times_out_without_observation(stopped, monkeypatch):
     settings, job, facts, date = stopped
-    monkeypatch.setattr(module, '_LOCK_WAIT_SECONDS', .15, raising=False)
+    monkeypatch.setattr(module, '_ADMISSION_LOCK_WAIT_SECONDS', .15)
     observed = []
     review = module.MaintenanceReview(settings,
         observer=lambda job: observed.append(job) or copy.deepcopy(facts), clock=lambda: date[0])
@@ -152,3 +161,79 @@ def test_receipt_history_changed_during_wait_still_denies(stopped):
 
         with after_real_contention(change_then_release), pytest.raises(ControlError):
             review.exclusions(plan['sha256'])
+
+
+@pytest.fixture
+def authorized_rollout(mixed, tmp_path, monkeypatch):
+    settings, _, _, _, date = mixed
+    sandbox = BackupSandbox.create(tmp_path)
+    sandbox.seed_complete_controller()
+    root = sandbox.settings.controller_state_root
+    shutil.copytree(settings.state_root, root, dirs_exist_ok=True)
+    settings.state_root = root
+    settings.jobs_dir = root/'jobs'
+    settings.lock_file = sandbox.settings.lifecycle_lock
+    review = coverage(mixed)
+    plan = review.plan()
+    receipt = review.confirm(plan['plan_id'], plan['sha256'])
+    monkeypatch.setattr(module, 'MaintenanceReview', lambda settings: review)
+    scoped = replace(sandbox.settings, maintenance_review=receipt['review_sha256'])
+    backup_id = 'backup-20261013T120000Z-12345678'
+    guard = GuardState(scoped)
+    guard.begin_rollout(backup_id)
+    guard.authorize_rollout(backup_id)
+    return scoped, backup_id, date
+
+
+def test_rollout_complete_survives_worker_holding_lock_beyond_five_seconds(authorized_rollout):
+    scoped, backup_id, _ = authorized_rollout
+    with held_lock(scoped.lifecycle_lock) as release:
+        timer = Timer(6, release)
+        try:
+            with after_real_contention(timer.start):
+                result = _dispatch('rollout-complete', backup_id, scoped)
+        finally:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
+    assert result['result'] == 'rollout_completed'
+    assert not scoped.rollout_marker.exists()
+    assert not scoped.rollout_permit.exists()
+    GuardState(scoped).assert_control_plane_allowed()
+
+
+@pytest.mark.parametrize('fault', ['timeout', 'expired', 'changed_lock', 'running'])
+def test_rollout_wait_never_bypasses_admission(authorized_rollout, monkeypatch, fault):
+    scoped, backup_id, date = authorized_rollout
+    monkeypatch.setattr(module, '_ADMISSION_LOCK_WAIT_SECONDS', .3)
+    before = [path.read_bytes() for path in (scoped.rollout_marker, scoped.rollout_permit)]
+    with held_lock(scoped.lifecycle_lock) as release:
+        def intervene():
+            if fault == 'timeout':
+                return
+            if fault == 'expired':
+                date[0] += timedelta(hours=6)
+            elif fault == 'running':
+                path = next((scoped.controller_state_root/'legacy-setup-reservations').glob('*.json'))
+                private_replace(path, dict(private_read(path), state='running'))
+            else:
+                scoped.lifecycle_lock.rename(scoped.lifecycle_lock.with_suffix('.previous'))
+                scoped.lifecycle_lock.touch(mode=0o600)
+            release()
+
+        with after_real_contention(intervene), pytest.raises(BackupError) as error:
+            _dispatch('rollout-complete', backup_id, scoped)
+    assert error.value.code == 'backup_preflight_failed'
+    assert [path.read_bytes() for path in (scoped.rollout_marker, scoped.rollout_permit)] == before
+
+
+def test_queue_review_retains_short_wait(stopped):
+    from alt_deploy_backup.setup_queue_review import QueueAdmissionReview
+    settings = stopped[0]
+    assert module._LOCK_WAIT_SECONDS == 5
+    review = QueueAdmissionReview(settings)
+    with held_lock(settings.lock_file):
+        start = time.monotonic()
+        with pytest.raises(ControlError):
+            review.plan(stopped[1].job_id, 'job-20261013T120000Z-12345678')
+        assert 4.9 <= time.monotonic() - start < 10

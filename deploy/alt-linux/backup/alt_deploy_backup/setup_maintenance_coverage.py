@@ -7,7 +7,7 @@ import stat
 
 from .setup_compat import control_module, history_fingerprint, MAINTENANCE_MODULES,valid_validator_catalog
 from .setup_closed_failure import ClosedFailureEvidence
-from .setup_maintenance_review import MaintenanceReview, maintenance_lock, native_observe, denied, review_history
+from .setup_maintenance_review import MaintenanceReview, native_observe, denied, review_history
 from .setup_partial_observation import validate_evidence
 
 
@@ -132,7 +132,7 @@ class MaintenanceCoverage(MaintenanceReview):
 
     def plan(self):
         try:
-            with maintenance_lock(self.settings):
+            with self._review_lock():
                 payload = self._snapshot_all()
                 now = self.clock().replace(microsecond=0)
                 body = {'schema_version': self.schema_version, 'operation': self.operation, 'created_at': now.isoformat(),
@@ -151,7 +151,7 @@ class MaintenanceCoverage(MaintenanceReview):
 
     def exclusions(self, sha):
         try:
-            with maintenance_lock(self.settings):
+            with self._review_lock():
                 self._receipt(sha)
                 plan, _, _ = self._protected_plan(self.prefix+sha, sha)
                 if self._plan_snapshot(plan['payload']) != plan['payload']: raise denied()

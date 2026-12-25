@@ -114,8 +114,10 @@ def test_confirmation_deadline_and_duplicate_cannot_extend_window(stopped):
     assert review.exclusions(receipt['review_sha256'])['job_ids'] == {job.job_id}
 
 
-def test_foreign_held_lifecycle_lock_denies_before_observation(stopped):
+def test_foreign_held_lifecycle_lock_denies_before_observation(stopped, monkeypatch):
     import multiprocessing
+    from alt_deploy_backup import setup_maintenance_review
+    monkeypatch.setattr(setup_maintenance_review, '_ADMISSION_LOCK_WAIT_SECONDS', .2)
     settings, job, facts, date = stopped
     ready_recv, ready_send = multiprocessing.get_context('fork').Pipe(False)
     done_recv, done_send = multiprocessing.get_context('fork').Pipe(False)

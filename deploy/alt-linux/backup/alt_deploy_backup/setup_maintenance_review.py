@@ -14,6 +14,9 @@ from .setup_compat import control_module, history_fingerprint, validate_job
 
 
 _LOCK_WAIT_SECONDS = 5.0
+# An idle worker can hold the lifecycle lock for a complete history scan.
+# Only controller maintenance may wait through this, never queue admission.
+_ADMISSION_LOCK_WAIT_SECONDS = 180.0
 
 
 def review_history(history):
@@ -80,7 +83,7 @@ def validate_artifacts(root):
 
 
 @contextmanager
-def maintenance_lock(settings):
+def maintenance_lock(settings, *, wait_seconds=_LOCK_WAIT_SECONDS):
     """Read an existing lifecycle lock without changing its owner or metadata."""
     path = settings.lock_file
     uid = control_module('setup_jobs').service_uid(settings)
@@ -101,9 +104,8 @@ def maintenance_lock(settings):
                   and parts[5] == token for line in Path('/proc/locks').read_text().splitlines()
                   if len(parts := line.split()) >= 8)
         if not own:
-            # An idle worker briefly owns the same lifecycle lock. Wait only
-            # for ownership, then run every admission check on fresh evidence.
-            deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+            # Wait only for ownership. Never retry a failed admission or mutation.
+            deadline = time.monotonic() + wait_seconds
             while True:
                 if time.monotonic() >= deadline: raise denied()
                 try:
@@ -214,6 +216,11 @@ class MaintenanceReview:
 
     def _read(self, path):
         return self.io.private_read(path, owner_uid=self.jobs.service_uid(self.settings))
+
+    def _review_lock(self):
+        if self.purpose == 'controller_maintenance_only':
+            return maintenance_lock(self.settings, wait_seconds=_ADMISSION_LOCK_WAIT_SECONDS)
+        return maintenance_lock(self.settings)
 
     def _history(self, job_id, *, candidate_job_id=None):
         root = self.settings.state_root
@@ -347,7 +354,7 @@ class MaintenanceReview:
 
     def plan(self, job_id):
         try:
-            with maintenance_lock(self.settings):
+            with self._review_lock():
                 payload = self._snapshot(job_id)
                 now = self.clock().replace(microsecond=0)
                 body = {'schema_version': 1, 'operation': self.operation, 'created_at': now.isoformat(),
@@ -367,7 +374,7 @@ class MaintenanceReview:
         if self.schema_version == 1 and self.purpose == 'controller_maintenance_only' and self._is_coverage(plan_id, sha):
             return self._coverage_service(plan_id,sha).confirm(plan_id,sha)
         try:
-            with maintenance_lock(self.settings):
+            with self._review_lock():
                 plan, created, expires = self._protected_plan(plan_id, sha)
                 if self.clock() >= expires or self._plan_snapshot(plan['payload']) != plan['payload']: raise denied()
                 path = self.reviews/(sha+'.json')
@@ -396,7 +403,7 @@ class MaintenanceReview:
         if self.schema_version == 1 and self.purpose == 'controller_maintenance_only' and self._is_coverage(self.prefix+str(sha), sha):
             return self._coverage_service(self.prefix+str(sha),sha).exclusions(sha)
         try:
-            with maintenance_lock(self.settings):
+            with self._review_lock():
                 self._receipt(sha)
                 plan, _, _ = self._protected_plan('setup-maintenance-'+sha, sha)
                 if self._snapshot(plan['payload']['job_id']) != plan['payload']: raise denied()
