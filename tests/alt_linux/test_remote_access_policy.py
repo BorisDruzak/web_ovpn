@@ -371,6 +371,95 @@ def test_component_policy_observation_requires_preparation_not_application_readi
     assert 'authenticated' not in fact['checks']
 
 
+def test_installed_policy_uses_install_source_only_for_readonly_verification(tmp_path, monkeypatch):
+    from alt_deploy import setup_runtime
+    from alt_deploy.component_catalog import ComponentCatalog
+    from alt_deploy.component_probe import desired_queries
+    from alt_deploy.component_probe_script import inspect_component
+
+    module = helper()
+    state, run = runtime(tmp_path, legacy=False)
+    module.apply_policy(tmp_path, request(observe(module, tmp_path, run)), run=run)
+    marker = tmp_path / 'var/lib/alt-vnc-access-policy/prepared.json'
+    original = marker.read_bytes()
+    catalog = ComponentCatalog.load(SOURCE)
+    components = [catalog.component('remote.vnc_policy')]
+    monkeypatch.setattr(setup_runtime, 'source_fingerprint', lambda *args: 'c' * 64)
+    current = desired_queries(SOURCE, catalog, components)[0]
+    verified = desired_queries(SOURCE, catalog, components, installed_vnc_source='a' * 64)[0]
+    assert current == dict(verified, source_sha256='c' * 64)
+    assert inspect_component(tmp_path, current, {}, None, None, run)['checks']['ready'] is False
+    assert inspect_component(tmp_path, verified, {}, None, None, run)['checks']['ready'] is True
+    assert state['mutations'] == []
+    assert marker.read_bytes() == original
+    state['nft']['nftables'] = [
+        {'table': {'family': 'inet', 'name': 'other'}},
+        {'chain': {'family': 'inet', 'table': 'other', 'name': 'input',
+                   'type': 'filter', 'hook': 'input', 'prio': 0, 'policy': 'drop'}}]
+    assert inspect_component(tmp_path, verified, {}, None, None, run)['checks']['ready'] is False
+    state['nft']['nftables'] = []
+    marker.write_text(json.dumps(dict(json.loads(original), source_sha256='f' * 64)))
+    assert inspect_component(tmp_path, verified, {}, None, None, run)['checks']['ready'] is False
+
+
+@pytest.mark.parametrize('fault', [None, 'run', 'machine', 'assignment', 'plan', 'source', 'policy', 'failed'])
+def test_vnc_install_source_requires_verified_full_setup_history(tmp_path, fault):
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from alt_deploy.component_catalog import ComponentCatalog
+    from alt_deploy.full_workflow import PROFILE, build_workflow_plan
+    from alt_deploy.setup import installed_vnc_source
+    from alt_deploy.setup_plans import SetupPlanStore
+
+    catalog = ComponentCatalog.load(SOURCE)
+    profile = catalog.profile(PROFILE)
+    machine = SimpleNamespace(uuid='11111111-2222-3333-4444-555555555555', hostname='alt-test-pc1',
+                              ip='192.0.2.10')
+    identity = dict(machine_uuid=machine.uuid, software_profile=PROFILE, remote_access_profile='krfb',
+                    object_guid='12345678-2222-3333-4444-555555555555', object_sid='S-1-5-21-1',
+                    login='test', computer_ou='OU=TEST')
+    workflow = build_workflow_plan(catalog, {'servers': ['192.0.2.53']})
+    if fault == 'policy':
+        workflow['policy']['vnc']['port'] = 5901
+    store = SetupPlanStore(tmp_path, clock=lambda: datetime(2020, 1, 1, tzinfo=timezone.utc))
+    plan = store.create(dict(engine_schema_version=2, source_sha256='a' * 64,
+        catalog_sha256=catalog.fingerprint, machine=vars(machine), binding=identity, profile=profile,
+        components=catalog.ordered(profile['components'], os_id='alt-kworkstation-11'), workflow=workflow))
+    run = dict(run_id='setup-run-'+'a'*32, machine_uuid=machine.uuid, status='successful',
+               plan_id=plan['plan_id'], plan_sha256=plan['sha256'], source_sha256='a' * 64)
+    binding = dict(identity, run_id=run['run_id'], result='successful')
+    if fault == 'run': run['run_id'] = 'setup-run-'+'b'*32
+    if fault == 'machine': machine.hostname = 'alt-other-pc1'
+    if fault == 'assignment': binding['object_guid'] = '99999999-2222-3333-4444-555555555555'
+    if fault == 'plan':
+        plan['payload']['machine']['hostname'] = 'alt-other-pc1'
+        (store.root / (plan['plan_id']+'.json')).write_text(json.dumps(plan))
+    if fault == 'source': run['source_sha256'] = 'b' * 64
+    if fault == 'failed': run['status'] = 'failed'
+    if fault:
+        assert installed_vnc_source(store, machine, binding, run) is None
+        return
+
+    # Exercise verify through the real SSH query builder. No execution or network access.
+    from alt_deploy.component_probe import ComponentProbe
+    from alt_deploy.setup import SetupService
+    queries = []
+
+    def capture(command, **kwargs):
+        queries.extend(json.loads(kwargs['input_text'])['components'])
+        return 1, '{}', ''
+
+    settings = SimpleNamespace(ansible_project_dir=SOURCE, known_hosts_file='unused', private_key_file='unused')
+    probe = ComponentProbe(settings, runner=capture)
+    service = SimpleNamespace(
+        plans=store, component_probe=probe, _catalog=lambda: catalog,
+        _verify_identity=lambda _: dict(machine_uuid=machine.uuid, status='successful', run=run),
+        assignments=SimpleNamespace(get=lambda _: binding), machines=SimpleNamespace(resolve=lambda _: machine),
+        directory=SimpleNamespace(user=lambda login: dict(login=login, upn=login+'@sosnadmin.local')))
+    SetupService.verify(service, machine.uuid)
+    assert [q['source_sha256'] for q in queries if q['recipe'] == 'vnc_policy'] == ['a' * 64]
+
+
 @pytest.mark.parametrize('case',['clean','absent_parent','missing_context','wrong_phase','helper_collision','parent_symlink'])
 def test_real_ansible_policy_protocol_and_noop(tmp_path,case):
     import yaml

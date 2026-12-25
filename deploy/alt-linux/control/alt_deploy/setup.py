@@ -16,6 +16,38 @@ from .setup_assignments import DomainAssignmentStore
 from .setup_plans import SetupPlanStore, digest, private_create, private_read, private_replace
 
 RUN_RE = re.compile(r'^setup-run-[0-9a-f]{32}$')
+VNC_POLICY_ID = 'remote.vnc_policy'
+KRFB_ID = 'remote.krfb'
+
+
+def installed_vnc_source(plans, machine, binding, run):
+    """Recover provenance for observation only. Never authorize execution from history."""
+    from .full_workflow import PROFILE
+    from .setup_jobs import validate_plan
+    from .setup_plans import PLAN_ID_RE
+
+    try:
+        if (binding['software_profile'] != PROFILE or binding['result'] != 'successful'
+                or run['status'] != 'successful' or run['run_id'] != binding['run_id']
+                or run['machine_uuid'] != machine.uuid or not PLAN_ID_RE.fullmatch(run['plan_id'])):
+            return None
+        plan = private_read(plans.root / f"{run['plan_id']}.json")
+        # Validates the content address and archived workflow (including DIRECT_POLICY).
+        # An expired plan remains evidence, but can never be applied by this path.
+        validate_plan(plan, 'full_setup')
+        payload = plan['payload']
+        identity = DomainAssignmentStore.identity_binding(
+            machine.uuid, binding, binding['computer_ou'], PROFILE, binding['remote_access_profile'])
+        if (plan['plan_id'] == run['plan_id'] and plan['sha256'] == run['plan_sha256']
+                and payload['source_sha256'] == run['source_sha256']
+                and payload['machine']['uuid'] == machine.uuid and payload['machine']['hostname'] == machine.hostname
+                and payload['binding'] == identity
+                and payload['workflow']['phases'][0]['component_ids'][0] == VNC_POLICY_ID):
+            return payload['source_sha256']
+    except (ControlError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+        # Without a verified historical source retain the strict live-source check.
+        return None
+    return None
 
 
 def computer_matches(computer, hostname, ou):
@@ -224,7 +256,7 @@ class SetupService:
             from .component_probe import ComponentProbe, ssh_binding
             from .component_verification import VerificationEngine, valid_evidence, package_health_ready
             profile = catalog.profile(software)
-            selection = profile['components'] + (['remote.krfb'] if remote == 'krfb' and 'remote.krfb' not in profile['components'] else [])
+            selection = profile['components'] + ([KRFB_ID] if remote == 'krfb' and KRFB_ID not in profile['components'] else [])
             components = catalog.ordered(selection, os_id='alt-kworkstation-11')
             probe = self.component_probe or ComponentProbe(self.settings)
             facts = probe.observe(machine, user, components, allow_unresolved=not observed['trust'], profile_id=software)
@@ -236,7 +268,7 @@ class SetupService:
                     or not package_health_ready(facts)):
                 raise fail('setup_probe_invalid', 'Full Setup component preflight cannot verify machine or package activity')
             if workflow is not None:
-                vnc=facts['components'].get('remote.vnc_policy')
+                vnc=facts['components'].get(VNC_POLICY_ID)
                 if (not isinstance(vnc,dict) or vnc.get('error_code') is not None
                         or vnc.get('checks',{}).get('backend_verified') is not True
                         or vnc.get('checks',{}).get('external_policy_clear') is not True):
@@ -547,14 +579,18 @@ class SetupService:
         from .component_verification import VerificationEngine, package_health_ready
         binding = self.assignments.get(result['machine_uuid'])
         selected = catalog.profile(binding['software_profile'])['components']
-        if binding['remote_access_profile'] == 'krfb' and 'remote.krfb' not in selected:
-            selected = selected+['remote.krfb']
+        if binding['remote_access_profile'] == 'krfb' and KRFB_ID not in selected:
+            selected = selected + [KRFB_ID]
         machine = self.machines.resolve(result['machine_uuid'])
         user = self.directory.user(binding['login'])
         try:
-            observed = (self.component_probe or ComponentProbe(self.settings)).observe(
-                machine, user, catalog.ordered(selected, os_id='alt-kworkstation-11'), profile_id=binding['software_profile'])
             prior = result['run']
+            options = {}
+            if result['status'] == 'successful' and VNC_POLICY_ID in selected:
+                options['installed_vnc_source'] = installed_vnc_source(self.plans, machine, binding, prior)
+            observed = (self.component_probe or ComponentProbe(self.settings)).observe(
+                machine, user, catalog.ordered(selected, os_id='alt-kworkstation-11'),
+                profile_id=binding['software_profile'], **options)
             verification = VerificationEngine(catalog).evaluate(observed, selected,
                 reboot_required=prior.get('reboot_required', False) if prior.get('original_boot_id') else False,
                 original_boot_id=prior.get('original_boot_id'))

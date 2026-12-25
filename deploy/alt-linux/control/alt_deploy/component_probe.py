@@ -88,7 +88,17 @@ def _power_template(path):
     return _ini(''.join(match[2].replace('{{ profile }}', p) for p in profiles) + text[match.end():])
 
 
-def desired_queries(project, catalog, components, *, profile_id='base'):
+def _vnc_policy_query(project, installed_source):
+    """Run today's observer, checking the marker against its verified producer."""
+    from .setup_runtime import source_fingerprint
+    helper = project/'roles/remote_access_policy/templates/alt-vnc-access-policy.py.j2'
+    _regular(helper)
+    if installed_source is None:
+        installed_source = source_fingerprint(project, Path(__file__).parent)
+    return {'helper_source': helper.read_text(encoding='utf-8'), 'source_sha256': installed_source}
+
+
+def desired_queries(project, catalog, components, *, profile_id='base', installed_vnc_source=None):
     """Reuse package manifests, role defaults, templates and literal helper declarations."""
     project = Path(project)
     queries = []
@@ -154,11 +164,7 @@ def desired_queries(project, catalog, components, *, profile_id='base'):
             query['entries'] = [entry for identifier, entry in query['defaults']['desktop_shortcuts_component_entries'].items()
                                 if identifier in selected_ids]
         elif recipe == 'vnc_policy':
-            from .setup_runtime import source_fingerprint
-            helper = roles/'remote_access_policy/templates/alt-vnc-access-policy.py.j2'
-            _regular(helper)
-            query.update(helper_source=helper.read_text(encoding='utf-8'),
-                         source_sha256=source_fingerprint(project,Path(__file__).parent))
+            query.update(_vnc_policy_query(project, installed_vnc_source))
         elif recipe == 'krfb':
             from .full_workflow import is_full_profile
             filename='krfbrc-managed.j2' if is_full_profile(catalog.profile(profile_id)) else 'krfbrc.j2'
@@ -216,7 +222,8 @@ class ComponentProbe:
         self.settings = settings
         self.runner = runner or bounded_run
 
-    def observe(self, machine, user: dict, components: list[dict], *, allow_unresolved=False, profile_id='base') -> dict:
+    def observe(self, machine, user: dict, components: list[dict], *, allow_unresolved=False,
+                profile_id='base', installed_vnc_source=None) -> dict:
         try:
             login = normalize_login(user['login'])
             if user['upn'] != login+'@'+DOMAIN:
@@ -227,7 +234,8 @@ class ComponentProbe:
             catalog = ComponentCatalog.load(self.settings.ansible_project_dir)
             query = {'schema_version': 1, 'machine_uuid': machine.uuid, 'hostname': machine.hostname,
                      'login': login, 'upn': user['upn'],
-                     'components': desired_queries(self.settings.ansible_project_dir, catalog, components, profile_id=profile_id)}
+                     'components': desired_queries(self.settings.ansible_project_dir, catalog, components,
+                                                   profile_id=profile_id, installed_vnc_source=installed_vnc_source)}
             script = Path(__file__).with_name('component_probe_script.py')
             _regular(script)
             command = ['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
