@@ -42,7 +42,23 @@ BEFORE_NTP = ('ee9a5de75fdb29ed', 'a41ed09f9eb69947', '45f978a50d7dc07f', '81107
 NTP_CHECK = 'task-64d891e3b687f77f'  # manual_preflight/tasks/main.yml:48
 
 
-def _validate_ntp_failure(result, events, finalizers):
+ENDPOINT = 'software.endpoint_agent'
+ENDPOINT_FINALIZERS = ('task-9343fea39eca7ad6', 'task-8851bfea633f7d7c',
+                       'task-0df1c31dec416be0', 'task-9812e887102e8882')
+
+
+def _endpoint_checks():
+    # Publication lookup, manifest pin and clean-state probe, never the installer.
+    rows = [(ENDPOINT, 'component', 'apply', 'component_start', False, 'started')]
+    for task in ('31736891f9303755', 'd1924f5e1821c3df', '3d54bedc5fcc2dc7'):
+        rows.extend([(ENDPOINT, 'task-'+task, 'apply', 'task_start', False, 'started'),
+                     (ENDPOINT, 'task-'+task, 'apply', 'task_ok', False, 'ok')])
+    rows.extend([(DOMAIN_READY, 'task-e4e773badebaa8a8', 'apply', 'task_start', False, 'started'),
+                 (DOMAIN_READY, 'task-e4e773badebaa8a8', 'apply', 'task_ok', False, 'ok')])
+    return rows
+
+
+def _validate_ntp_failure(result, events, finalizers, *, endpoint):
     expected = [('component', 'apply', 'component_start', False, 'started')]
     for stage, group in (('apply', SETUP_PROLOGUE), ('preflight', BEFORE_NTP)):
         for task in group:
@@ -56,9 +72,13 @@ def _validate_ntp_failure(result, events, finalizers):
             expected.append((task, 'apply', 'task_failed', False, 'task_failed'))
         else:
             expected.append((task, 'apply', 'task_ok', task == finalizers[-2], 'ok'))
-    actual = [(e['task_id'], e['stage'], e['type'], e['changed'], e['code']) for e in events]
+    expected = [(DOMAIN_READY, *row) for row in expected]
+    if endpoint:
+        position = 1 + 2 * len(SETUP_PROLOGUE)
+        expected[position:position] = _endpoint_checks()
+    actual = [(e['component_id'], e['task_id'], e['stage'], e['type'], e['changed'], e['code']) for e in events]
     if (actual != expected or result.get('reboot_required') is not False
-            or any(e['component_id'] != DOMAIN_READY or e['component_version'] != 1 for e in events)):
+            or any(e['component_version'] != 1 for e in events)):
         raise denied()
 
 
@@ -100,7 +120,13 @@ def validate_prejoin_compatibility(original, result, events):
             or result.get('error',{}).get('code') != 'configure_critical_phase_failed'
             or not events or [e.get('sequence') for e in events] != list(range(1,len(events)+1))): raise denied()
     if phase == 'preflight':
-        return _validate_ntp_failure(result, events, finalizers)
+        profile = original.get('profile', {})
+        endpoint = ENDPOINT in profile.get('components', [])
+        if endpoint:
+            if profile.get('id') != 'workstation-full-v1' or profile.get('version') != 1:
+                raise denied()
+            finalizers = ENDPOINT_FINALIZERS
+        return _validate_ntp_failure(result, events, finalizers, endpoint=endpoint)
     tasks = [e for e in events if e['type'].startswith('task_')]
     if (any(e['stage']=='domain_join' or e['component_id'] not in
             (DOMAIN_READY,'system.base','remote.vnc_policy','remote.krfb') for e in events)

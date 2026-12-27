@@ -1,6 +1,8 @@
 """A sealed compatibility failure before first join permits one fresh successor."""
 import copy
+import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +31,59 @@ def ntp_rows():
             rows.extend([('task-'+task, stage, kind, False) for kind in ('task_start', 'task_ok')])
     rows.extend([('task-64d891e3b687f77f', 'preflight', kind, False) for kind in ('task_start','task_failed')])
     return rows
+
+
+def _callback_id(relative, label):
+    base = Path(__file__).resolve().parents[2]/'deploy/alt-linux/ansible'
+    lines = (base/relative).read_text(encoding='utf-8').splitlines()
+    line, = [i for i, text in enumerate(lines, 1) if text.strip() == '- name: '+label]
+    return 'task-'+hashlib.sha256(f'/home/altserver/ansible/{relative}:{line}'.encode()).hexdigest()[:16]
+
+
+def _endpoint_journal(rows):
+    role = 'roles/software_endpoint_agent/tasks/preflight.yml'
+    critical = 'playbooks/tasks/configure_critical_phase.yml'
+    extra = [('component', 'component_start', 'started')]
+    for label in ('Check admission for this IP and the newest public kit',
+                  'Pin the approved publication for the system phase',
+                  'Require a clean installation before changing the workstation'):
+        task = _callback_id(role, label)
+        extra.extend([(task, 'task_start', 'started'), (task, 'task_ok', 'ok')])
+    index = next(i for i, row in enumerate(rows) if row['stage'] == 'preflight')
+    start = rows[index-2]
+    assert start['task_id'] == _callback_id(critical, 'Check Endpoint publication and campaign before the first change')
+    rows[index:index] = [dict(start, component_id='software.endpoint_agent', task_id=task, type=kind, code=code)
+                         for task, kind, code in extra] + [
+        dict(row, task_id=_callback_id(critical, 'Run manual preflight')) for row in rows[index-2:index]]
+    for offset, label in ((-8,'Build failed configure result'), (-6,'Persist failed configure result'),
+                          (-2,'Fail critical workstation configuration')):
+        for i in (offset, offset+1):
+            rows[i]['task_id'] = _callback_id(critical, label)
+    for i, row in enumerate(rows, 1):
+        row['sequence'] = i
+
+
+@pytest.mark.parametrize('prejoin', ['ntp'], indirect=True)
+def test_endpoint_ntp_failure_requires_exact_readonly_journal(prejoin):
+    setup, _, old, *_ = prejoin
+    validator = backend('setup_partial_observation').validate_prejoin_compatibility
+    original = copy.deepcopy(old.request['plan']['payload'])
+    result = private_read(setup.settings.state_root/'configure-runs'/('e'*32)/'result.json')
+    rows = [private_read(p) for p in sorted((old.job_dir/'events').glob('*.json'))]
+    _endpoint_journal(rows)
+    with pytest.raises(ControlError):
+        validator(original, result, rows)
+    original['profile'] = dict(id='workstation-full-v1', version=1, components=['software.endpoint_agent'])
+    validator(original, result, rows)
+    for index, field, value in ((37,'component_id','domain.ready'), (38,'component_version',2),
+                                (39,'changed',True), (40,'stage','domain_join'), (43,'code','skipped'),
+                                (44,'task_id',COMPAT), (-1,'task_id',FINALIZERS[-1])):
+        altered = copy.deepcopy(rows)
+        altered[index][field] = value
+        with pytest.raises(ControlError):
+            validator(original, result, altered)
+    with pytest.raises(ControlError):
+        validator(original, result, rows[:37]+rows[46:])
 
 
 @pytest.fixture
