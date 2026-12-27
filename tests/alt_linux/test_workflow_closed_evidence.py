@@ -15,7 +15,7 @@ from test_component_catalog import project
 
 
 @pytest.fixture
-def closed_workflow(phase_job):
+def closed_workflow(phase_job, request):
     store,jobs,job,ready,identity,admissions,setup=phase_job
     root=setup.settings.state_root;payload=job.request['plan']['payload'];run_id='setup-run-'+'a'*32;configure_id='b'*32
     result={'schema_version':1,'machine_uuid':job.machine_uuid,'hostname':payload['machine']['hostname'],
@@ -42,7 +42,12 @@ def closed_workflow(phase_job):
     store.admission=PhaseAdmissionReview(setup.settings,clock=setup.clock,readiness=store.readiness).admit_phase_candidate
     with exclusive_lock(setup.settings.lock_file):
         store.enqueue(job,'user',ready);claim=store.claim(jobs.get(job.job_id),'user',identity)
-        store.complete(jobs.get(job.job_id),'user',phase_result(status='outcome_unverified',changed=None,
+        phase = getattr(request, 'param', 'user')
+        if phase == 'final_dns':
+            store.complete(jobs.get(job.job_id),'user',phase_result())
+            store.enqueue(jobs.get(job.job_id),phase,dict(ready,phase=phase))
+            claim=store.claim(jobs.get(job.job_id),phase,identity)
+        store.complete(jobs.get(job.job_id),phase,phase_result(status='outcome_unverified',changed=None,
             code='workflow_phase_timeout',verification_sha256=None,target_processes_absent=False))
     return store,jobs,jobs.get(job.job_id),setup,run,claim
 

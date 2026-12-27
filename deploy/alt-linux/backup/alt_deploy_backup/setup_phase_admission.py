@@ -56,7 +56,11 @@ class PhaseAdmissionReview:
         review = QueueAdmissionReview(self.settings, clock=self.clock)
         archived = review.foreign_history(job, candidate)
         if archived is not None:
-            current = ClosedFailureEvidence(self.settings, clock=self.clock).load(job.job_id)
+            if 'dns_review_sha256' in archived:
+                from .setup_workflow_closed import ClosedWorkflowEvidence
+                current = ClosedWorkflowEvidence(self.settings).load(job.job_id)
+            else:
+                current = ClosedFailureEvidence(self.settings, clock=self.clock).load(job.job_id)
             if current['history_sha256'] != archived['history_sha256']:
                 raise denied()
             return archived['lease_ids'], archived['history_sha256'], self.io.digest(archived)

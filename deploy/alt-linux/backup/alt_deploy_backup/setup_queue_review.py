@@ -44,28 +44,32 @@ class QueueAdmissionReview(MaintenanceReview):
     review_directory = 'setup-queue-reviews'
 
     def foreign_history(self, old, candidate):
-        """Only a durably finished failure outside its execution window can be local evidence."""
+        """Bind immutable foreign history to this candidate, never to a retry."""
         submitted = self.jobs.timestamp(candidate.request['plan']['created_at'])
         cutoff = submitted - timedelta(hours=6)
         if self.jobs.timestamp(old.status['updated_at']) > cutoff:
             return None
+        extra = {}
         if 'workflow' in old.status:
-            # A consumed late phase still needs its own live quiet-process proof.
-            return None
-        closed = ClosedFailureEvidence(self.settings, clock=self.clock).load(old.job_id)
-        execution = self._read(old.job_dir/'execution.json')
-        if self.jobs.timestamp(execution['finished_at']) > cutoff:
-            return None
+            if (old.status['workflow'].get('current_phase') != 'final_dns'
+                    or submitted - self.jobs.timestamp(old.status['updated_at']) <= timedelta(days=1)):
+                return None
+            closed, computer, extra = self._archived_dns(old)
+        else:
+            closed = ClosedFailureEvidence(self.settings, clock=self.clock).load(old.job_id)
+            execution = self._read(old.job_dir/'execution.json')
+            if self.jobs.timestamp(execution['finished_at']) > cutoff:
+                return None
+            computer = closed['original']['computer']
         original = closed['original']
         incoming = candidate.request['plan']['payload']
-        self.distinct_candidate(candidate.request['identities'], old.request['identities'], original['computer'])
+        self.distinct_candidate(candidate.request['identities'], old.request['identities'], computer)
         old_key, new_key = (p['ssh_binding']['host_public_sha256'] for p in (original, incoming))
         if (not all(re.fullmatch(SHA256_PATTERN, key) for key in (old_key, new_key))
                 or old_key == new_key
                 or ipaddress.ip_address(original['machine']['ip']) == ipaddress.ip_address(incoming['machine']['ip'])):
             raise denied()
         identity = control_module('setup_phases').effective_identity(self.settings, candidate)
-        computer = original['computer']
         self.distinct_candidate(identity, old.request['identities'], computer)
         if identity.get('computer_guid') and not computer['objects']:
             # A failed first join can have created a computer after planning.
@@ -75,7 +79,25 @@ class QueueAdmissionReview(MaintenanceReview):
                 raise denied()
             self.distinct_candidate(identity, old.request['identities'], computer)
         return {'job_id': old.job_id, 'history_sha256': closed['history_sha256'],
-                'lease_ids': sorted(closed['lease_ids']), 'computer': computer}
+                'lease_ids': sorted(closed['lease_ids']), 'computer': computer, **extra}
+
+    def _archived_dns(self, old):
+        from .setup_workflow_closed import ClosedWorkflowEvidence
+        from .setup_workflow_maintenance import WorkflowMaintenanceCoverage
+        service = ClosedWorkflowEvidence(self.settings)
+        closed = service.load(old.job_id)
+        if closed['phase'] != 'final_dns' or closed['lease_ids']:
+            raise denied()
+        coverage = WorkflowMaintenanceCoverage(self.settings, clock=self.clock)
+        mode, facts, proof, _ = coverage._phase_evidence(old, closed)
+        if mode != 'phase_archived_dns':
+            raise denied()
+        self._validate_joined(closed['original'], facts)
+        computer = facts['computer']
+        if (any(computer['objects'][0].get(k) != v for k, v in closed['computer'].items())
+                or service.load(old.job_id)['history_sha256'] != closed['history_sha256']):
+            raise denied()
+        return closed, computer, {'dns_review_sha256': proof['live_review_sha256']}
 
     def _check_other_work(self, repository, candidate, allowed):
         phases = control_module('setup_phases')
@@ -281,6 +303,16 @@ class QueueAdmissionReview(MaintenanceReview):
         except Exception: raise denied() from None
 
 
+def _valid_closed_record(row, history):
+    fields = {'job_id', 'computer', 'lease_ids', 'history_sha256'}
+    if row['history_sha256'] != history[row['job_id']]:
+        return False
+    if 'dns_review_sha256' in row:
+        return (set(row) == fields | {'dns_review_sha256'} and row['lease_ids'] == []
+                and re.fullmatch(SHA256_PATTERN, row['dns_review_sha256']) is not None)
+    return set(row) == fields and len(row['lease_ids']) == 2
+
+
 def covered_jobs(payload):
     evidence = payload['evidence']
     if 'closed_jobs' not in evidence:
@@ -291,9 +323,7 @@ def covered_jobs(payload):
     if (set(evidence) != {'closed_jobs'} or not isinstance(rows, list) or not rows
             or rows[0]['job_id'] != payload['job_id']
             or [r['job_id'] for r in rows] != sorted(payload['history'])
-            or any(set(r) != {'job_id','computer','lease_ids','history_sha256'}
-                   or len(r['lease_ids']) != 2 or r['history_sha256'] != payload['history'][r['job_id']]
-                   for r in rows)
+            or not all(_valid_closed_record(r, payload['history']) for r in rows)
             or sorted(item for r in rows for item in r['lease_ids']) != payload['lease_ids']):
         raise denied()
     return rows
@@ -357,6 +387,8 @@ def validate_artifacts(root):
             'source_sha256':candidate.request['plan']['payload'].get('source_sha256')}: raise denied()
         for record in covered_jobs(payload):
             old = repository.get(record['job_id'])
+            if 'dns_review_sha256' in record and old.status.get('workflow', {}).get('current_phase') != 'final_dns':
+                raise denied()
             QueueAdmissionReview.distinct_candidate(reference['identities'], old.request['identities'], record['computer'])
         plans[sha] = value
     for path, value in documents(QueueAdmissionReview.review_directory):

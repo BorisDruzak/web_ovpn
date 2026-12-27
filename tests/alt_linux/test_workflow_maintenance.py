@@ -180,3 +180,62 @@ def test_archived_dns_requires_bound_live_confirmation(workflow_maintenance,monk
     assert review.exclusions(new['sha256'])['job_ids']=={job.job_id}
     with pytest.raises(ControlError):
         review.exclusions(plan['sha256'])
+
+
+@pytest.mark.parametrize('closed_workflow', ['final_dns'], indirect=True)
+@pytest.mark.parametrize('fault', ['none', 'missing', 'ssh', 'ip', 'identity', 'process', 'young'])
+def test_queue_and_followup_revalidate_separate_archived_dns(workflow_maintenance, monkeypatch, fault):
+    from alt_deploy.setup_plans import SetupPlanStore
+    from alt_deploy_backup import setup_workflow_maintenance as module
+    from alt_deploy_backup.setup_phase_admission import PhaseAdmissionReview
+    from alt_deploy_backup.setup_queue_review import QueueAdmissionReview, validate_artifacts
+    from alt_deploy_backup.setup_workflow_closed import ClosedWorkflowEvidence
+    review, _, jobs, old, setup, facts, _, date = workflow_maintenance
+    date[0] = review.jobs.timestamp(old.status['updated_at']) + timedelta(seconds=1)
+    plan = review.plan()
+    if fault != 'missing':
+        review.confirm(plan['plan_id'], plan['sha256'])
+    date[0] += timedelta(hours=12 if fault == 'young' else 25)
+    payload = copy.deepcopy(old.request['plan']['payload'])
+    payload['machine'].update(uuid='22222222-3333-4444-5555-666666666666', hostname='alt-t2-pc2')
+    if fault != 'ip':
+        payload['machine']['ip'] = '192.168.101.248'
+    if fault != 'ssh':
+        payload['ssh_binding']['host_public_sha256'] = '3'*64
+    payload['request'].update(machine_uuid=payload['machine']['uuid'], final_hostname='alt-t2-pc2')
+    payload['computer'] = {'hostname': 'alt-t2-pc2', 'exists': False, 'objects': []}
+    candidate = SetupPlanStore(setup.settings.state_root, clock=review.clock).create(payload)
+    jobs = review.jobs.SetupJobRepository(setup.settings, clock=review.clock)
+    target = jobs.submit(candidate, operation='full_setup')
+    current = {k:copy.deepcopy(facts[k]) for k in ('machine','computer','ou_identity','user')}
+    if fault == 'identity':
+        current['user']['state'] = 'disabled'
+
+    def observe(settings, job, *, identity_only):
+        assert identity_only
+        return current
+
+    def children(self, job, *, require_dns):
+        assert require_dns
+        if fault == 'process':
+            raise module.denied()
+
+    monkeypatch.setattr(module, 'native_observe', observe)
+    monkeypatch.setattr(ClosedWorkflowEvidence, 'children_quiet', children)
+    queue = QueueAdmissionReview(setup.settings, clock=review.clock,
+                                 observer=lambda *_:pytest.fail('contacted historical target'))
+    if fault == 'young':
+        assert queue.foreign_history(old, target) is None
+        return
+    if fault != 'none':
+        with pytest.raises(ControlError):
+            queue.admit_candidate(target.job_id)
+        return
+    assert queue.admit_candidate(target.job_id) == {'job_ids': {old.job_id}, 'lease_ids': set()}
+    validate_artifacts(setup.settings.state_root)
+    phase = PhaseAdmissionReview(setup.settings, clock=review.clock, observer=queue.observer)
+    assert phase._closed(old, target)[0] == []
+    current['user']['state'] = 'disabled'
+    with pytest.raises(ControlError):
+        phase._closed(old, target)
+    assert jobs.get(old.job_id).state == 'unknown_requires_review'
