@@ -134,3 +134,49 @@ def test_late_phase_maintenance_plan_accepts_large_retained_history(workflow_mai
     review.confirm(plan['plan_id'], plan['sha256'])
     history[next(iter(history))] = 'e'*64
     with pytest.raises(ControlError): review.exclusions(plan['sha256'])
+
+
+@pytest.mark.parametrize('fault',['none','history','identity','unconfirmed','live_child','young','user'])
+def test_archived_dns_requires_bound_live_confirmation(workflow_maintenance,monkeypatch,fault):
+    from alt_deploy_backup import setup_workflow_maintenance as module
+    from alt_deploy_backup.setup_workflow_closed import ClosedWorkflowEvidence
+    review,_,_,job,_,facts,quiet,date=workflow_maintenance
+    repo,rows,leases=review._discover()
+    row=rows[0]
+    row['phase']='user' if fault=='user' else 'final_dns'
+    date[0]=review.jobs.timestamp(job.status['updated_at'])+timedelta(seconds=1)
+    monkeypatch.setattr(review,'_discover',lambda:(repo,rows,leases))
+    plan=review.plan()
+    if fault!='unconfirmed':
+        review.confirm(plan['plan_id'],plan['sha256'])
+    date[0]+=timedelta(hours=12 if fault=='young' else 25)
+    if fault in ('young','user'):
+        assert review._snapshot_all()['covered'][0]['mode']=='phase_joined'
+        return
+    review.observer=review.quiet=lambda *_:pytest.fail('contacted historical target')
+    if fault=='history':
+        row['history_sha256']='a'*64
+    current={k:copy.deepcopy(facts[k]) for k in ('machine','computer','ou_identity','user')}
+    if fault=='identity':
+        current['user']['state']='disabled'
+    def identity(settings,job,*,identity_only):
+        assert identity_only
+        return current
+    def children(self,job,*,require_dns):
+        assert require_dns
+        if fault=='live_child':
+            raise module.denied()
+    monkeypatch.setattr(module,'native_observe',identity)
+    monkeypatch.setattr(ClosedWorkflowEvidence,'children_quiet',children)
+    if fault!='none':
+        with pytest.raises(ControlError):
+            review.plan()
+        return
+    new=review.plan()
+    item=review._protected_plan(new['plan_id'],new['sha256'])[0]['payload']['covered'][0]
+    assert item['mode']=='phase_archived_dns'
+    assert item['process_evidence']['live_review_sha256']==plan['sha256']
+    review.confirm(new['plan_id'],new['sha256'])
+    assert review.exclusions(new['sha256'])['job_ids']=={job.job_id}
+    with pytest.raises(ControlError):
+        review.exclusions(plan['sha256'])

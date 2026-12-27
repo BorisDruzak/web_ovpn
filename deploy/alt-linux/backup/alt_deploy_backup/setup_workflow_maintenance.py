@@ -1,4 +1,5 @@
 """Version-three controller-only coverage for immutable post-login UNKNOWNs."""
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
@@ -6,7 +7,7 @@ from .setup_compat import control_module,valid_validator_catalog
 from .setup_closed_failure import ClosedFailureEvidence
 from .setup_workflow_closed import ClosedWorkflowEvidence
 from .setup_maintenance_coverage import MaintenanceCoverage
-from .setup_maintenance_review import denied,review_history
+from .setup_maintenance_review import denied,review_history,native_observe,validate_artifacts
 
 
 def _validate_foreign_history(rows):
@@ -45,7 +46,16 @@ def validate_payload(value):
         if row['kind']=='closed_workflow_phase':
             has_phase=True
             proof=row['process_evidence']
-            if (row['phase'] not in ('user','final_dns') or row['lease_ids']!=[] or row['mode']!='phase_joined'
+            if row['mode']=='phase_archived_dns':
+                if (row['phase']!='final_dns' or not isinstance(proof,dict)
+                        or set(proof)!={'live_review_sha256','children_quiet'}
+                        or proof['children_quiet'] is not True
+                        or not re.fullmatch('[0-9a-f]{64}',proof['live_review_sha256'])):
+                    raise denied()
+                proof=row['evidence'].get('prior_process')
+            elif row['mode']!='phase_joined':
+                raise denied()
+            if (row['phase'] not in ('user','final_dns') or row['lease_ids']!=[]
                     or not isinstance(proof,dict) or set(proof)!={'schema_version','machine_uuid','hostname','boot_id','quiet'}
                     or type(proof['schema_version']) is not int or proof['schema_version']!=1 or proof['quiet'] is not True
                     or proof['machine_uuid']!=row['evidence']['machine']['uuid']
@@ -89,6 +99,46 @@ class WorkflowMaintenanceCoverage(MaintenanceCoverage):
                 or any(r['state']!='unknown_requires_review' for r in actual)):raise denied()
         return repository,closed,leases
 
+    def _prior_dns(self,row,ended):
+        # A retained confirmation proves only the past observation. It never
+        # authorizes this operation or extends the six-hour admission window.
+        validate_artifacts(self.settings.state_root)
+        candidates=[]
+        for path in self.reviews.glob('*.json'):
+            record=self._read(path)
+            if record['schema_version']!=3:
+                continue
+            sha=path.stem
+            plan,created,_=self._protected_plan(self.prefix+sha,sha)
+            confirmed=datetime.fromisoformat(record['confirmed_at'])
+            if created<ended or confirmed>self.clock():
+                continue
+            for item in plan['payload']['covered']:
+                if item['job_id']==row['job_id'] and item['mode']=='phase_joined':
+                    candidates.append((confirmed,sha,item))
+        if not candidates:
+            raise denied()
+        _,sha,item=max(candidates)
+        if any(item[k]!=row[k] for k in ('kind','phase','history_sha256','legacy_run_id',
+                                          'configuration_run_id','lease_ids')):
+            raise denied()
+        return sha,item
+
+    def _phase_evidence(self,job,row):
+        if row['phase']=='final_dns':
+            ended=self.jobs.timestamp(job.status['updated_at'])
+            if self.clock()-ended>timedelta(days=1):
+                sha,item=self._prior_dns(row,ended)
+                prior=item['evidence']
+                current=native_observe(self.settings,job,identity_only=True)
+                if (set(current)!={'machine','computer','ou_identity','user'}
+                        or any(prior[k]!=v for k,v in current.items())):
+                    raise denied()
+                ClosedWorkflowEvidence(self.settings).children_quiet(job,require_dns=True)
+                proof={'live_review_sha256':sha,'children_quiet':True}
+                return 'phase_archived_dns',prior,proof,item['process_evidence']
+        return 'phase_joined',self.observer(job),self.quiet(job),None
+
     def _snapshot_all(self):
         repository,closed,leases=self._discover();history=self._history(closed);validators=self._validators();covered=[]
         phases=[r for r in closed if r['kind']=='closed_workflow_phase']
@@ -96,11 +146,13 @@ class WorkflowMaintenanceCoverage(MaintenanceCoverage):
         for row in closed:
             job=repository.get(row['job_id']);process=None;phase=None
             if row['kind']=='closed_workflow_phase':
-                fresh=self.observer(job)
+                mode,fresh,process,prior=self._phase_evidence(job,row)
                 self._validate_joined(row['original'],fresh)
                 if (len(fresh['computer']['objects'])!=1 or any(fresh['computer']['objects'][0].get(k)!=v
                         for k,v in row['computer'].items())):raise denied()
-                process=self.quiet(job);mode='phase_joined';phase=row['phase'];run_id=row['legacy_run_id']
+                if prior is not None:
+                    fresh=dict(fresh,prior_process=prior)
+                phase=row['phase'];run_id=row['legacy_run_id']
             else:
                 run_id=row['failed_run_id']
                 mode,fresh=self._coverage_evidence(job,row,anchor)

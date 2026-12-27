@@ -131,7 +131,7 @@ def maintenance_lock(settings, *, wait_seconds=_LOCK_WAIT_SECONDS):
         os.close(fd)
 
 
-def observe(settings, job):
+def observe(settings, job, *, identity_only=False):
     """Only existing fixed read-only AD, identity and package collectors."""
     module = control_module('setup')
     service = module.SetupService(settings)
@@ -141,6 +141,10 @@ def observe(settings, job):
     ou = [entry for entry in service.directory.ous()
           if entry['dn'].casefold() == original['computer_ou'].casefold()]
     if original['computer_ou'] not in service.approved_ous or len(ou) != 1: raise denied()
+    if identity_only:
+        return {'machine': {'uuid': machine.uuid, 'hostname': machine.hostname, 'ip': machine.ip,
+                            'registration_sha256': control_module('setup_plans').digest(machine.raw)},
+                'user': user, 'ou_identity': ou[0], 'computer': service.directory.computer(machine.hostname)}
     facts = control_module('component_probe').ComponentProbe(settings).observe(
         machine, user, original['components'], profile_id=original['profile']['id'], allow_unresolved=True)
     return {'machine': {'uuid': machine.uuid, 'hostname': machine.hostname, 'ip': machine.ip,
@@ -162,9 +166,10 @@ def coverage_observe(settings, job):
     return PartialLocalObserver(settings).observe(closed,mode=mode)
 
 
-def native_observe(settings, job, *, coverage=False):
+def native_observe(settings, job, *, coverage=False, identity_only=False):
     uid = control_module('setup_jobs').service_uid(settings)
-    if os.geteuid() == uid: return coverage_observe(settings, job) if coverage else observe(settings, job)
+    if os.geteuid() == uid:
+        return coverage_observe(settings, job) if coverage else observe(settings, job, identity_only=identity_only)
     if os.geteuid() != 0: raise denied()
     # AD transport may refresh its private Kerberos cache. Run it as its owner.
     # Both module roots are trusted root-owned runtime code, never restored code.
@@ -191,7 +196,7 @@ def native_observe(settings, job, *, coverage=False):
         'ALT_DEPLOY_KNOWN_HOSTS='+str(settings.known_hosts_file),
         'ALT_DEPLOY_SERVICE_USER='+settings.service_user,
         '/usr/bin/python3', '-m', 'alt_deploy_backup.setup_maintenance_review', job.job_id,
-        *(['--coverage-observation'] if coverage else [])],
+        *(['--coverage-observation'] if coverage else []), *(['--identity-only'] if identity_only else [])],
         capture_output=True, timeout=180, check=False, env={'PATH': '/usr/bin:/bin'})
     if result.returncode or len(result.stdout) > 524288: raise denied()
     return control_module('setup_plans').decode_state_bytes(result.stdout)
@@ -441,5 +446,12 @@ if __name__ == '__main__':
     import sys
     settings = control_module('config').Settings.from_env()
     job = control_module('setup_jobs').SetupJobRepository(settings).get(sys.argv[1])
-    fresh = coverage_observe(settings, job) if sys.argv[2:] == ['--coverage-observation'] else observe(settings, job)
+    if sys.argv[2:] == ['--identity-only']:
+        fresh = observe(settings, job, identity_only=True)
+    elif sys.argv[2:] == ['--coverage-observation']:
+        fresh = coverage_observe(settings, job)
+    elif len(sys.argv) == 2:
+        fresh = observe(settings, job)
+    else:
+        raise denied()
     sys.stdout.buffer.write(control_module('setup_plans').canonical(fresh))

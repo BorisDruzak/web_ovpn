@@ -92,13 +92,18 @@ class ClosedWorkflowEvidence:
             'legacy_run_id':run_id,'configuration_run_id':configure_id,'original':original,'computer':computer,
             'binding':binding,'lease_ids':[],'history_sha256':self.io.digest(manifest),'manifest':manifest}
 
-    def quiet(self,job):
-        """Fresh process proof supplements, never rewrites, retained outcomes."""
+    def children_quiet(self,job,*,require_dns=False):
         records=control_module('setup_phases').WorkflowPhaseStore(self.settings).records(job)
+        if require_dns and (records['final_dns']['claim'] is None or records['final_dns']['result'] is None):
+            raise denied()
         processes=control_module('workflow_phase_process')
         for phase in ('user','final_dns'):
             claim=records[phase]['claim']
             if claim is not None and not processes.child_quiet(self.settings,job,phase,claim):raise denied()
+
+    def quiet(self,job):
+        """Fresh process proof supplements, never rewrites, retained outcomes."""
+        self.children_quiet(job)
         machine=control_module('setup').SetupService(self.settings).machines.resolve(job.machine_uuid)
         value=control_module('setup_phase_probe').observe_mutators(self.settings,machine)
         if value['quiet'] is not True:raise denied()
