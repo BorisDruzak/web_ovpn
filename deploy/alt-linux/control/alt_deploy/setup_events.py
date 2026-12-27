@@ -111,10 +111,25 @@ def _allowed_codes(component,scope):
         from .helper_diagnostics import CODES as HELPERS,UNAVAILABLE
         if component in HELPERS:allowed=allowed|HELPERS[component]|{UNAVAILABLE}
     return allowed
-def safe_task_event(result, *, component, event_type, diagnostic_binding=None,helper_diagnostic_bindings=None):
-    task = result._task
+def checkpoint_id(relative, label):
+    """Version 2 binds a static task name in its role, independent of line numbers."""
+    key = 'alt-setup:v2:' + relative + ':' + label
+    return 'task-' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+
+
+def event_task_id(task, semantic):
     path = task.get_path()
-    task_id = 'task-'+hashlib.sha256(path.encode('utf-8')).hexdigest()[:16]
+    if semantic:
+        source, _, line = path.rpartition(':')
+        label = getattr(task, 'name', None)
+        root = '/home/altserver/ansible/'
+        if source.startswith(root) and line.isdigit() and isinstance(label, str) and label:
+            return checkpoint_id(source[len(root):], label)
+    return 'task-' + hashlib.sha256(path.encode('utf-8')).hexdigest()[:16]
+
+
+def _stage_and_code(result, component, event_type):
+    task = result._task
     stage = 'apply'
     for candidate in STAGE_PRIORITY:
         if 'alt_setup_'+candidate in getattr(task, 'tags', ()):
@@ -131,6 +146,14 @@ def safe_task_event(result, *, component, event_type, diagnostic_binding=None,he
                 and isinstance(message['network_folders'], str)
                 and message['network_folders'] in ('ok', 'partial', 'unknown')):
             code = 'network_folders_' + message['network_folders']
+    return stage, code
+
+
+def safe_task_event(result, *, component, event_type, diagnostic_binding=None,
+                    helper_diagnostic_bindings=None, semantic=False):
+    task = result._task
+    task_id = event_task_id(task, semantic)
+    stage, code = _stage_and_code(result, component, event_type)
     if event_type in ('task_ok', 'task_failed'):
         diagnostic = _diagnostic_code(result, component, diagnostic_binding)
         if diagnostic is not None:

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
+import sys
 from pathlib import Path
 import time
 
@@ -16,6 +18,19 @@ from .locks import exclusive_lock
 from .setup_jobs import SetupJobRepository, service_uid, valid_process, unresolved_legacy_reservations, record_queue_check
 
 EXECUTING = {'preflight', 'running', 'verifying'}
+
+
+@contextmanager
+def measured(step, *, threshold=1.0):
+    """Report slow fixed operations without machine, session or AD data."""
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - start
+        if elapsed >= threshold:
+            print(json.dumps({'metric': 'setup_seconds', 'step': step,
+                              'seconds': round(elapsed, 3)}), file=sys.stderr, flush=True)
 
 
 def process_identity(settings, *, pid=None):
@@ -57,21 +72,47 @@ class SetupWorker:
         self.phases=phase_store or WorkflowPhaseStore(settings,clock=self.clock)
         self.phase_probe=phase_probe;self._retry_at={}
 
-    def _observe_phase(self,job,phase):
-        if time.monotonic()<self._retry_at.get(job.job_id,0):
-            raise fail('setup_phase_waiting','The selected user phase is waiting for fresh readiness')
+    def _sample(self, job, phase):
         if self.phase_probe is None:
             from .setup_phase_probe import WorkflowReadinessProbe
-            self.phase_probe=WorkflowReadinessProbe(self.settings)
-        from .setup_waiting import record,WAIT_CODES
+            self.phase_probe = WorkflowReadinessProbe(self.settings)
+        with measured('readiness_' + phase):
+            return self.phase_probe.observe(job, phase)
+
+    def _waiting_samples(self):
+        # Advisory reads only. Never cache across iterations, persist private
+        # input, issue a claim or reuse these observations as admission.
+        samples = {}
+        for job in self.jobs.list():
+            if job.state not in ('waiting_reboot', 'waiting_first_login') or 'workflow' not in job.status:
+                continue
+            phase = job.status['workflow']['current_phase']
+            if phase not in ('user', 'final_dns') or time.monotonic() < self._retry_at.get(job.job_id, 0):
+                continue
+            rows = self.phases.records(job)
+            if rows[phase]['ticket'] is None and rows['system']['result'] is not None:
+                try:
+                    value = self._sample(job, phase)
+                except Exception as error:
+                    value = error
+                samples[job.job_id] = (job.request, job.status, rows['system']['result'], value)
+        return samples
+
+    def _observe_phase(self, job, phase, sample=None):
+        if time.monotonic() < self._retry_at.get(job.job_id, 0):
+            raise fail('setup_phase_waiting', 'The selected user phase is waiting for fresh readiness')
+        from .setup_waiting import record, WAIT_CODES
         try:
-            value=self.phase_probe.observe(job,phase)
-            record(self.settings,job,phase,None,clock=self.clock)
+            if isinstance(sample, Exception):
+                raise sample
+            value = self._sample(job, phase) if sample is None else sample
+            record(self.settings, job, phase, None, clock=self.clock)
             return value
         except Exception as error:
-            self._retry_at[job.job_id]=time.monotonic()+30
-            code=getattr(error,'code','')
-            record(self.settings,job,phase,code if code in WAIT_CODES else 'workflow_readiness_unverified',clock=self.clock)
+            self._retry_at[job.job_id] = time.monotonic() + 30
+            code = getattr(error, 'code', '')
+            record(self.settings, job, phase, code if code in WAIT_CODES else 'workflow_readiness_unverified',
+                   clock=self.clock)
             raise
 
     def _engine(self):
@@ -107,26 +148,45 @@ class SetupWorker:
         with exclusive_lock(self.settings.lock_file):
             return self._reconcile_unlocked()
 
-    def _ready_phases(self):
+    def _finish_pending(self, job):
+        if time.monotonic() < self._retry_at.get(job.job_id, 0):
+            return
+        result = self._engine().finalize_workflow(job.job_id)
+        if result['state'] == 'waiting_first_login':
+            self._retry_at[job.job_id] = time.monotonic() + 30
+
+    def _enqueue_if_current(self, job, sample):
+        rows = self.phases.records(job)
+        if rows['final_dns']['result'] is not None:
+            self._finish_pending(job)
+            return None
+        phase = job.status['workflow']['current_phase']
+        if rows[phase]['ticket'] is not None:
+            return None
+        if sample is not None and sample[:3] != (job.request, job.status, rows['system']['result']):
+            return None
+        try:
+            ready = self._observe_phase(job, phase, sample[3] if sample else None)
+        except Exception:
+            return None
+        return self.phases.enqueue(job, phase, ready)
+
+    def _ready_phases(self, samples):
+        enqueued = {}
         for job in self.jobs.list():
             if 'workflow' not in job.status:continue
             if job.state not in ('waiting_reboot','waiting_first_login','verifying'):continue
-            rows=self.phases.records(job)
-            if rows['final_dns']['result'] is not None:
-                if time.monotonic()<self._retry_at.get(job.job_id,0):continue
-                result=self._engine().finalize_workflow(job.job_id)
-                if result['state']=='waiting_first_login':self._retry_at[job.job_id]=time.monotonic()+30
-                continue
-            phase=job.status['workflow']['current_phase']
-            if rows[phase]['ticket'] is not None:continue
-            try:ready=self._observe_phase(job,phase)
-            except Exception:continue
-            self.phases.enqueue(job,phase,ready)
+            ticket = self._enqueue_if_current(job, samples.get(job.job_id))
+            if ticket is not None:
+                phase = job.status['workflow']['current_phase']
+                enqueued[(job.job_id, phase)] = ticket['readiness']
+        return enqueued
 
     def _execute_phase(self,job_id,phase):
         job=self.jobs.get(job_id)
         try:
-            self.phases.claim(job,phase,process_identity(self.settings))
+            with measured('admission_' + phase):
+                self.phases.claim(job,phase,process_identity(self.settings))
             self._engine().execute_phase(job_id,phase)
             current=self.jobs.get(job_id)
             if current.state=='verifying':
@@ -142,8 +202,35 @@ class SetupWorker:
         current=self.jobs.get(job_id)
         return {'status':current.state,'job_id':job_id}
 
+    def _blocker(self, jobs, queued):
+        from .setup_retry import reviewed_history
+        reviewed, runs = reviewed_history(self.settings)
+        leases = [r for r in unresolved_legacy_reservations(self.settings)
+                  if r['run_id'] not in runs]
+        blocked = [job for job in jobs if job.state in EXECUTING | {'unknown_requires_review'} and job.job_id not in reviewed]
+        if leases or blocked:
+            exclusion = {'job_ids': set(), 'lease_ids': set()}
+            if queued:
+                from .setup_maintenance_review_bridge import queue_review_service
+                try:
+                    with measured('foreign_history'):
+                        exclusion = queue_review_service(self.settings).admit_candidate(queued[0].job_id)
+                except Exception:
+                    record_queue_check(self.settings, queued[0], code='setup_queue_admission_unverified',
+                                       checked_at=self.clock().isoformat())
+                    return {'status': 'blocked', 'code': 'setup_queue_admission_unverified'}
+            if any(r['reservation_id'] not in exclusion['lease_ids'] for r in leases):
+                return {'status': 'blocked', 'code': 'legacy_execution_unresolved'}
+            if any(job.job_id not in exclusion['job_ids'] for job in blocked):
+                return {'status': 'blocked', 'code': 'setup_job_unresolved'}
+            if queued:
+                record_queue_check(self.settings, queued[0], code=None, checked_at=self.clock().isoformat())
+        return None
+
     def run_once(self):
-        with exclusive_lock(self.settings.lock_file):
+        with measured('waiting_probes'):
+            samples = self._waiting_samples()
+        with exclusive_lock(self.settings.lock_file), measured('lifecycle_lock'):
             self._reconcile_unlocked()
             from .setup_partial_local_state import assert_no_pending
             try: assert_no_pending(self.settings)
@@ -152,35 +239,22 @@ class SetupWorker:
             if any(job.state in ACTIVE_STATES for job in JobRepository(self.settings).list()
                    if job.status.get('kind') != 'setup'):
                 return {'status': 'blocked', 'code': 'legacy_job_active'}
-            from .setup_retry import reviewed_legacy_runs
-            self._ready_phases()
+            enqueued = self._ready_phases(samples)
             jobs = self.jobs.list()
             from .setup_phases import eligible_candidates
-            candidates=eligible_candidates(self.settings,readiness=self._observe_phase)
+
+            def selection(job, phase):
+                return enqueued.get((job.job_id, phase)) or self._observe_phase(job, phase)
+
+            with measured('fifo_selection'):
+                candidates = eligible_candidates(self.settings, readiness=selection, first_only=True)
             if candidates and candidates[0][2] is not None:
                 return self._execute_phase(candidates[0][1],candidates[0][2])
             queued=[self.jobs.get(candidates[0][1])] if candidates else []
-            from .setup_retry import reviewed_jobs
-            reviewed = reviewed_jobs(self.settings)
-            leases = [r for r in unresolved_legacy_reservations(self.settings)
-                      if r['run_id'] not in reviewed_legacy_runs(self.settings)]
-            blocked = [job for job in jobs if job.state in EXECUTING | {'unknown_requires_review'} and job.job_id not in reviewed]
-            if leases or blocked:
-                exclusion = {'job_ids': set(), 'lease_ids': set()}
-                if queued:
-                    from .setup_maintenance_review_bridge import queue_review_service
-                    try:
-                        exclusion = queue_review_service(self.settings).admit_candidate(queued[0].job_id)
-                    except Exception:
-                        record_queue_check(self.settings, queued[0], code='setup_queue_admission_unverified',
-                                           checked_at=self.clock().isoformat())
-                        return {'status': 'blocked', 'code': 'setup_queue_admission_unverified'}
-                if any(r['reservation_id'] not in exclusion['lease_ids'] for r in leases):
-                    return {'status': 'blocked', 'code': 'legacy_execution_unresolved'}
-                if any(job.job_id not in exclusion['job_ids'] for job in blocked):
-                    return {'status': 'blocked', 'code': 'setup_job_unresolved'}
-                if queued:
-                    record_queue_check(self.settings, queued[0], code=None, checked_at=self.clock().isoformat())
+            with measured('history_validation'):
+                blocker = self._blocker(jobs, queued)
+            if blocker:
+                return blocker
             if not queued:
                 return {'status': 'idle'}
             job = self.jobs.claim(queued[0].job_id, process_identity(self.settings))

@@ -88,14 +88,20 @@ def reviewed_full_runs(settings, payload):
 
 
 def reviewed_legacy_runs(settings):
+    return reviewed_history(settings)[1]
+
+
+def reviewed_history(settings):
+    """Prove job and run exclusions together, once per admission pass."""
+    reviewed = reviewed_jobs(settings)
     result = set()
     jobs = SetupJobRepository(settings)
-    for old_id in reviewed_jobs(settings):
+    for old_id in reviewed:
         review = private_read(settings.state_root/'setup-job-reviews'/(old_id+'.json'), owner_uid=service_uid(settings))
         successor = jobs.get(review['successor_job_id'])
         if successor.request['operation'] == 'full_setup':
             result.update(reviewed_full_runs(settings, successor.request['plan']['payload']))
-    return result
+    return reviewed, result
 
 
 def validate_predecessor(settings, plan):

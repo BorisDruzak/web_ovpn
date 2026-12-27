@@ -300,7 +300,14 @@ class WorkflowPhaseStore:
                 observer=WorkflowReadinessProbe(self.settings).observe
             ready=validate_ready(job,phase,observer(job,phase),records['system']['result'])
             if ready['scope']!=row['ticket']['readiness']['scope']:raise denied('setup_phase_readiness_unverified')
-            candidates=eligible_candidates(self.settings,readiness=observer)
+            def selection(candidate, candidate_phase):
+                if (candidate.job_id, candidate_phase) == (job.job_id, phase):
+                    if candidate.request != job.request or candidate.status != job.status:
+                        raise denied()
+                    return ready
+                return observer(candidate, candidate_phase)
+
+            candidates = eligible_candidates(self.settings, readiness=selection, first_only=True)
             if not candidates or candidates[0][1:]!=(job.job_id,phase):raise denied('setup_phase_not_queue_head')
             ticket_sha=digest(row['ticket']);admit=self.admission
             if admit is None:
@@ -428,25 +435,44 @@ def validate_phase_artifacts(settings):
     return sequences
 
 
-def eligible_candidates(settings,*,readiness=None):
+def _candidate(store, job, readiness):
+    if not job.status['claimed']:
+        return job.status['admission_sequence'], job.job_id, None
+    if 'workflow' not in job.status:
+        return None
+    phase = job.status['workflow']['current_phase']
+    records = store.records(job)
+    row = records[phase]
+    if row['ticket'] is None or row['claim'] is not None:
+        return None
+    try:
+        if readiness is None:
+            from .setup_phase_probe import WorkflowReadinessProbe
+            readiness = WorkflowReadinessProbe(store.settings).observe
+        ready = validate_ready(job, phase, readiness(job, phase), records['system']['result'])
+        if ready['scope'] != row['ticket']['readiness']['scope']:
+            return None
+    except Exception:
+        return None
+    return row['ticket']['admission_sequence'], job.job_id, phase
+
+
+def eligible_candidates(settings, *, readiness=None, first_only=False):
     """Common FIFO; absent/busy graphical sessions never head-block other PCs."""
     jobs=SetupJobRepository(settings);store=WorkflowPhaseStore(settings)
     candidates=[]
-    for job in jobs.list():
-        if job.state!='queued':continue
-        if not job.status['claimed']:
-            candidates.append((job.status['admission_sequence'],job.job_id,None));continue
-        if 'workflow' not in job.status:continue
-        phase=job.status['workflow']['current_phase'];records=store.records(job);row=records[phase]
-        if row['ticket'] is None or row['claim'] is not None:continue
-        try:
-            if readiness is None:
-                from .setup_phase_probe import WorkflowReadinessProbe
-                readiness=WorkflowReadinessProbe(settings).observe
-            ready=validate_ready(job,phase,readiness(job,phase),records['system']['result'])
-            if ready['scope']!=row['ticket']['readiness']['scope']:continue
-        except Exception:continue
-        candidates.append((row['ticket']['admission_sequence'],job.job_id,phase))
+    def sequence(job):
+        if job.status['claimed'] and 'workflow' in job.status:
+            workflow = job.status['workflow']
+            return workflow['phases'][workflow['current_phase']]['admission_sequence']
+        return job.status['admission_sequence']
+
+    for job in sorted((j for j in jobs.list() if j.state == 'queued'), key=sequence):
+        if first_only and candidates:
+            break
+        entry = _candidate(store, job, readiness)
+        if entry is not None:
+            candidates.append(entry)
     return sorted(candidates)
 
 

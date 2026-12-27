@@ -1,7 +1,7 @@
 ---
 - name: Check admission for this IP and the newest public kit
   ansible.builtin.command:
-    argv: [/usr/bin/python3, -IB, "{{ endpoint_publication_helper }}", "{{ inventory_hostname }}"]
+    argv: [/usr/bin/python3, -IB, "{{ endpoint_publication_helper }}", "{{ inventory_hostname }}", --expected, "{{ lookup('env', 'ALT_SETUP_ENDPOINT_MANIFEST', default=undef()) }}"]
   delegate_to: localhost
   become: false
   register: endpoint_lookup

@@ -43,22 +43,194 @@ NTP_CHECK = 'task-64d891e3b687f77f'  # manual_preflight/tasks/main.yml:48
 
 
 ENDPOINT = 'software.endpoint_agent'
-ENDPOINT_FINALIZERS = ('task-9343fea39eca7ad6', 'task-8851bfea633f7d7c',
-                       'task-0df1c31dec416be0', 'task-9812e887102e8882')
+# Reviewed complete preset. Each block specifies component, stage and role file.
+# The left column decodes already sealed v1 journals. v2 uses the static label
+# and relative source file only. Never infer a missing step from a later one.
+CHECKPOINTS = """
+@ domain.ready apply playbooks/03-configure-domain-workstation.yml
+a02001b53aede56b Gathering Facts
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+54d81fdc3d993b10 Initialize structured configure result
+24a6b873509c4852 Set configure phase to preflight
+58976148c48d1fe2 Run component catalog preflight
+@ domain.ready apply playbooks/tasks/configure_component_preflight.yml
+16cefc22981d0056 Load the published component and artifact registry
+af6f466d5b33a557 Derive the selected profile or single component from the validated registry
+552c14cffa19fe45 Select published software keys and their approved roles
+93b3e6cd5495544c Assert supported remote access profile
+41d72c274552992c Require all selected artifact contracts to equal the published registry
+df66124dc5280df7 Assert selected software catalog entries are enabled and complete
+aaceca57db640949 Require CryptoPro license presence without exposing its value
+a73179392c553cc5 Inspect selected package artifacts on the controller
+57fcd8538dc16a43 Assert selected package artifacts are regular and checksum-valid
+d9d462849fe37dc0 Read all selected controller RPM identities
+07d4f110a11168f0 Assert all selected controller RPM identities before any component mutation
+f351d25e6dfabed3 Record successful component catalog preflight
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+6d1613c15d62c524 Require the original managed system phase for the complete preset
+c9c597a2ae402e6e Check Endpoint publication and campaign before the first change
+@ software.endpoint_agent apply roles/software_endpoint_agent/tasks/preflight.yml
+31736891f9303755 Check admission for this IP and the newest public kit
+d1924f5e1821c3df Pin the approved publication for the system phase
+3d54bedc5fcc2dc7 Require a clean installation before changing the workstation
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+e4e773badebaa8a8 Run manual preflight
+@ domain.ready preflight roles/manual_preflight/tasks/main.yml
+ee9a5de75fdb29ed Read ALT operating system metadata
+a41ed09f9eb69947 Validate ALT Linux Workstation K 11.x release
+45f978a50d7dc07f Read target UUID
+81107a185149e118 Validate target UUID
+bca14023c843ed3b Verify ansible passwordless sudo
+24ba0f78906fcb13 Verify default route
+0534827ee603aaba Validate default route
+64d891e3b687f77f Verify time synchronization
+c25a28d2f34e635c Validate time synchronization
+1dfb70b2dcd4084a Verify AD LDAP SRV record
+c8a162a87c32d1c1 Verify AD Kerberos SRV record
+556606212fb73c82 Validate AD DNS
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+b4f48af1039ab293 Set configure phase to identity
+e3a7aaaad3f07dc0 Run workstation identity
+@ domain.ready identity roles/workstation_identity/tasks/main.yml
+00ab41d08b13ed8a Validate requested hostname mode
+bf6ce54e2180a464 Read current static hostname
+5669092e8fec1857 Define accepted static hostname values for the approved workstation
+cf2058addebf02ce Verify approved static hostname without changing it
+a8109ec04dcdc3c4 Apply explicitly confirmed static hostname
+4990801a83bc77b1 Read resulting static hostname
+2b76c7b899a9b8fe Verify resulting static hostname
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+a15534373e9f2166 Prepare direct authenticated VNC policy before upgrade or join
+@ remote.vnc_policy apply roles/remote_access_policy/tasks/main.yml
+1f4525d85e80307d Require the internally claimed complete-workstation system phase
+ba8e9a11007f053e Inspect fixed policy helper parent directories
+0594d967cab7958c Require protected policy helper parent directories
+0f2098bb0c98fa9e Create only the absent fixed policy helper directory
+ef14961167aa5c64 Inspect the fixed policy helper before installation
+559e958d4d9feb21 Reject an unowned policy helper collision
+71ecb7020e1e3a82 Install the fixed private direct VNC policy helper
+924dd0cf1fd67055 Apply only the exact freshly observed and claimed direct policy
+e1618d57a48ebb69 Require verified direct policy preparation
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+e0d5467380849472 Set configure phase to upgrade
+5b1793aed999172e Run prejoin upgrade
+@ domain.ready upgrade roles/prejoin_upgrade/tasks/main.yml
+99f06399b4e9f3aa Initialize deferred upgrade reboot decision
+9a7ea4e3c749677b Read current ALT authentication scheme before upgrade
+689b226768433273 Detect whether the workstation is already domain joined
+136da758e88606fc Inspect APT source files before first join
+1516e49297f07c47 Require regular root-owned APT source files
+e59133cfaabe1f9d Select the approved p11 package mirror before first join
+@ domain.ready download roles/prejoin_upgrade/tasks/main.yml
+a9c7914abc8afd95 Refresh ALT package metadata before first domain join
+@ domain.ready upgrade roles/prejoin_upgrade/tasks/main.yml
+3be8f8abf2e42bb2 Check future Group Policy client compatibility before changing packages
+@ domain.ready transaction roles/prejoin_upgrade/tasks/main.yml
+813eaa9a9aee21e0 Perform the full ALT upgrade before first domain join
+@ domain.ready upgrade roles/prejoin_upgrade/tasks/main.yml
+88d4d0ecab1315b9 Request a deferred reboot after the full pre-join ALT upgrade
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+af78fb8ebee07653 Install KRFB only for the later genuine user phase
+@ remote.krfb apply roles/remote_access_krfb/tasks/system.yml
+1de691b6b72361e4 Require verified direct policy before installing the later user server
+@ remote.krfb transaction roles/remote_access_krfb/tasks/system.yml
+ec0f57ade099ab91 Install the fixed KRFB package without user autostart or launch
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+5b2ca56c6f2aae5c Run workstation base
+@ system.base transaction roles/workstation_base/tasks/main.yml
+aae3400924cce37c Install ALT domain prerequisites
+@ system.base apply roles/workstation_base/tasks/main.yml
+00d7bfa161895c3d Define supported Plasma desktop sessions
+7ed94694ab0ccec5 Validate requested Plasma desktop session
+0f93f3c6fd7afbda Check that requested Plasma session is installed
+10ef925fea0ce453 Require requested Plasma session
+8e4449ac8a641249 Create LightDM local configuration directory
+39a261dcd3244443 Remove legacy forced Plasma X11 session configuration
+1f8f9cc19bb5eda5 Select managed Plasma session in LightDM
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+bc50a8587eae3bf9 Set configure phase to network prerequisites
+1af8fce9971ecbbc Run group policy prerequisites
+@ domain.ready transaction roles/alt_group_policy_prerequisites/tasks/main.yml
+e76e1874456286b3 Install the ALT Group Policy client before domain join
+@ domain.ready network roles/alt_group_policy_prerequisites/tasks/main.yml
+d465ce48bb435a43 Repair the installed GPO client before domain join
+@ domain.ready network roles/alt_group_policy_compat/tasks/main.yml
+b05f8296698112dd Check or repair the inspected gpupdate client baseline
+5735ab09588eb5b5 Require verified gpupdate client compatibility
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+9343fea39eca7ad6 Build failed configure result
+8851bfea633f7d7c Persist failed configure result
+@ domain.ready apply playbooks/tasks/write_configure_result.yml
+0df1c31dec416be0 Write structured configure result on controller
+@ domain.ready apply playbooks/tasks/configure_critical_phase.yml
+9812e887102e8882 Fail critical workstation configuration
+""".strip()
+FAILURE_GATES = {'preflight': '64d891e3b687f77f', 'upgrade': '3be8f8abf2e42bb2',
+                 'network': '5735ab09588eb5b5'}
+MUTABLE_TASKS = frozenset({
+    '0f2098bb0c98fa9e', '71ecb7020e1e3a82', '924dd0cf1fd67055', 'e59133cfaabe1f9d',
+    'ec0f57ade099ab91', 'aae3400924cce37c', '8e4449ac8a641249', '39a261dcd3244443',
+    '1f8f9cc19bb5eda5', 'e76e1874456286b3', 'b05f8296698112dd',
+})
 
 
-def _endpoint_checks():
-    # Publication lookup, manifest pin and clean-state probe, never the installer.
-    rows = [(ENDPOINT, 'component', 'apply', 'component_start', False, 'started')]
-    for task in ('31736891f9303755', 'd1924f5e1821c3df', '3d54bedc5fcc2dc7'):
-        rows.extend([(ENDPOINT, 'task-'+task, 'apply', 'task_start', False, 'started'),
-                     (ENDPOINT, 'task-'+task, 'apply', 'task_ok', False, 'ok')])
-    rows.extend([(DOMAIN_READY, 'task-e4e773badebaa8a8', 'apply', 'task_start', False, 'started'),
-                 (DOMAIN_READY, 'task-e4e773badebaa8a8', 'apply', 'task_ok', False, 'ok')])
-    return rows
+def _checkpoints():
+    for line in CHECKPOINTS.splitlines():
+        if line.startswith('@ '):
+            _, component, stage, source = line.split()
+        else:
+            legacy, label = line.split(' ', 1)
+            yield legacy, component, stage, source, label
 
 
-def _validate_ntp_failure(result, events, finalizers, *, endpoint):
+def _outcomes(key, legacy, phase):
+    if legacy in (FAILURE_GATES[phase], '9812e887102e8882'):
+        code = 'component_preflight_failed' if key[2] == 'preflight' else 'task_failed'
+        return {(*key, 'task_failed', False, code)}
+    if legacy == 'a8109ec04dcdc3c4':  # verify-only hostname, never rename
+        return {(*key, 'task_skipped', False, 'skipped')}
+    changed = legacy in ('813eaa9a9aee21e0', '0df1c31dec416be0')
+    allowed = {(*key, 'task_ok', changed, 'ok')}
+    if legacy in MUTABLE_TASKS:
+        allowed.add((*key, 'task_ok', True, 'ok'))
+    if legacy == '0f2098bb0c98fa9e':
+        allowed.add((*key, 'task_skipped', False, 'skipped'))
+    return allowed
+
+
+def _endpoint_sequence(phase, semantic):
+    checkpoint = control_module('setup_events').checkpoint_id if semantic else None
+    tasks = list(_checkpoints())
+    last = next(i for i, row in enumerate(tasks) if row[0] == FAILURE_GATES[phase])
+    seen = set()
+    for legacy, component, stage, source, label in tasks[:last+1] + tasks[-4:]:
+        if component not in seen:
+            seen.add(component)
+            yield {(component, 'component', 'apply', 'component_start', False, 'started')}
+        task = checkpoint(source, label) if semantic else 'task-' + legacy
+        key = component, task, stage
+        yield {(*key, 'task_start', False, 'started')}
+        yield _outcomes(key, legacy, phase)
+
+
+def _validate_endpoint(profile, result, events):
+    phase = result['phase']
+    if (profile.get('id') != 'workstation-full-v1' or profile.get('version') != 1
+            or result.get('reboot_required') is not (phase == 'network')
+            or len(events) < 2):
+        raise denied()
+    semantic = events[1]['task_id'] != 'task-' + SETUP_PROLOGUE[0]
+    expected = list(_endpoint_sequence(phase, semantic))
+    if len(events) != len(expected):
+        raise denied()
+    for row, allowed in zip(events, expected):
+        value = tuple(row[k] for k in ('component_id', 'task_id', 'stage', 'type', 'changed', 'code'))
+        if (type(row['changed']) is not bool or type(row['component_version']) is not int
+                or row['component_version'] != 1 or value not in allowed):
+            raise denied()
+
+
+def _validate_ntp_failure(result, events, finalizers):
     expected = [('component', 'apply', 'component_start', False, 'started')]
     for stage, group in (('apply', SETUP_PROLOGUE), ('preflight', BEFORE_NTP)):
         for task in group:
@@ -73,9 +245,6 @@ def _validate_ntp_failure(result, events, finalizers, *, endpoint):
         else:
             expected.append((task, 'apply', 'task_ok', task == finalizers[-2], 'ok'))
     expected = [(DOMAIN_READY, *row) for row in expected]
-    if endpoint:
-        position = 1 + 2 * len(SETUP_PROLOGUE)
-        expected[position:position] = _endpoint_checks()
     actual = [(e['component_id'], e['task_id'], e['stage'], e['type'], e['changed'], e['code']) for e in events]
     if (actual != expected or result.get('reboot_required') is not False
             or any(e['component_version'] != 1 for e in events)):
@@ -119,14 +288,11 @@ def validate_prejoin_compatibility(original, result, events):
             or result.get('components') != {} or result.get('verification',{}).get('group_policy') is not False
             or result.get('error',{}).get('code') != 'configure_critical_phase_failed'
             or not events or [e.get('sequence') for e in events] != list(range(1,len(events)+1))): raise denied()
+    profile = original.get('profile', {})
+    if ENDPOINT in profile.get('components', []):
+        return _validate_endpoint(profile, result, events)
     if phase == 'preflight':
-        profile = original.get('profile', {})
-        endpoint = ENDPOINT in profile.get('components', [])
-        if endpoint:
-            if profile.get('id') != 'workstation-full-v1' or profile.get('version') != 1:
-                raise denied()
-            finalizers = ENDPOINT_FINALIZERS
-        return _validate_ntp_failure(result, events, finalizers, endpoint=endpoint)
+        return _validate_ntp_failure(result, events, finalizers)
     tasks = [e for e in events if e['type'].startswith('task_')]
     if (any(e['stage']=='domain_join' or e['component_id'] not in
             (DOMAIN_READY,'system.base','remote.vnc_policy','remote.krfb') for e in events)

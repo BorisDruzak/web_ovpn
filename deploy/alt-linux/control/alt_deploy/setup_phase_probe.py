@@ -131,13 +131,18 @@ class WorkflowReadinessProbe:
             if system is None or phase not in ('user','final_dns'):raise ValueError
             # This existing collector binds registration, exact AD employee,
             # machine trust, current source/catalog and pinned SSH identities.
-            stage='components'
-            facts,verification=self.setup._observe_job_result(job.request['plan'],own_job_id=job.job_id)
-            stage='directory'
-            machine=self.setup.machines.resolve(job.machine_uuid);user=self.setup.directory.user(payload['user']['login'])
-            if user!=payload['user']:raise fail('workflow_identity_changed','The selected employee identity differs')
-            ous=[o for o in self.setup.directory.ous() if o['dn'].casefold()==payload['computer_ou'].casefold()]
-            computer=self.setup.directory.computer(machine.hostname)
+            from .setup_worker import measured
+            stage = 'components'
+            with measured('component_verification'):
+                facts, verification = self.setup._observe_job_result(job.request['plan'], own_job_id=job.job_id)
+            stage = 'directory'
+            with measured('directory'):
+                machine = self.setup.machines.resolve(job.machine_uuid)
+                user = self.setup.directory.user(payload['user']['login'])
+                if user != payload['user']:
+                    raise fail('workflow_identity_changed', 'The selected employee identity differs')
+                ous = [o for o in self.setup.directory.ous() if o['dn'].casefold() == payload['computer_ou'].casefold()]
+                computer = self.setup.directory.computer(machine.hostname)
             if (len(ous)!=1 or ous[0]!=payload['ou_identity'] or payload['computer_ou'] not in self.setup.approved_ous
                     or len(computer['objects'])!=1):raise fail('workflow_identity_changed','The selected directory identities differ')
             obj=computer['objects'][0];current_computer={k:obj[k] for k in ('object_guid','object_sid','dn','dns_hostname')}
@@ -176,8 +181,9 @@ class WorkflowReadinessProbe:
             program=target_program(phase_observer=True)
             args=ssh_prefix(self.settings,machine)+['sudo -n /usr/bin/python3 -I -B -c '+shlex.quote(program)]
             stage='graphical_session'
-            rc,raw,_=self.runner(args,input_text=json.dumps(request),timeout=90,max_bytes=65536,
-                environment={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+            with measured('ssh_desktop'):
+                rc, raw, _ = self.runner(args, input_text=json.dumps(request), timeout=90, max_bytes=65536,
+                    environment={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
             from .krfb_runtime import _unique_object
             reply=json.loads(raw,object_pairs_hook=_unique_object)
             if (rc==4 and set(reply)=={'schema_version','status','code'} and type(reply['schema_version']) is int

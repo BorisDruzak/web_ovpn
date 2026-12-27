@@ -109,8 +109,6 @@ class PhaseAdmissionReview:
             job=store._actor(repository.get(job_id));records=store.records(job);row=records[phase]
             if (job.state!='queued' or row['ticket'] is None or row['claim'] is not None
                     or self.io.digest(row['ticket'])!=ticket_sha256):raise denied()
-            candidates=control_module('setup_phases').eligible_candidates(self.settings,readiness=self.readiness)
-            if not candidates or candidates[0][1:]!=(job_id,phase):raise denied()
             from .setup_compat import partial_store
             partial=partial_store(self.settings.state_root)
             if partial is not None and partial.pending_attempts():raise denied()
@@ -128,7 +126,23 @@ class PhaseAdmissionReview:
             observer=self.readiness
             if observer is None:
                 observer=control_module('setup_phase_probe').WorkflowReadinessProbe(self.settings).observe
-            ready=control_module('setup_phases').validate_ready(job,phase,observer(job,phase),records['system']['result'])
+            # Evaluate FIFO after the historical checks. Only the exact head's
+            # fresh observation can enter this one-shot admission.
+            observations = []
+
+            def observe_head(current, step):
+                value = observer(current, step)
+                if (current.job_id, step) == (job_id, phase):
+                    if current.request != job.request or current.status != job.status:
+                        raise denied()
+                    observations.append(value)
+                return value
+
+            phases = control_module('setup_phases')
+            candidates = phases.eligible_candidates(self.settings, readiness=observe_head)
+            if not candidates or candidates[0][1:] != (job_id, phase) or len(observations) != 1:
+                raise denied()
+            ready = phases.validate_ready(job, phase, observations[0], records['system']['result'])
             if ready['scope']!=row['ticket']['readiness']['scope']:raise denied()
             from .setup_maintenance_coverage import MaintenanceCoverage
             body={'schema_version':1,'purpose':'post_login_phase_only','job_id':job_id,'phase':phase,

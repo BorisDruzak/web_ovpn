@@ -570,7 +570,13 @@ class ConfigurePlanner:
             )
             from .setup_jobs import current_setup_job
             managed_job = current_setup_job(self.settings)
+            environment.pop('ALT_SETUP_ENDPOINT_MANIFEST', None)
             if managed_job is not None:
+                if workflow_context is not None:
+                    manifest = managed_job.request['plan']['payload']['prerequisites'].get('endpoint_manifest_sha256')
+                    if not isinstance(manifest, str) or not re.fullmatch('[a-f0-9]{64}', manifest):
+                        raise ControlError('endpoint_publication_unverified', 'Missing approved Endpoint publication', 4)
+                    environment['ALT_SETUP_ENDPOINT_MANIFEST'] = manifest
                 domain_component = next(c for c in managed_job.request['plan']['payload']['components']
                                         if c['id'] == 'domain.ready')
                 environment.update(ANSIBLE_STDOUT_CALLBACK='alt_setup_events',

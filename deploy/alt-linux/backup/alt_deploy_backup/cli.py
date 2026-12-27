@@ -19,7 +19,7 @@ from .secrets import FingerprintKeyStore
 from .settings import BackupSettings
 
 
-COMMANDS_WITHOUT_ID = {"create", "list", "guard", "install-check"}
+COMMANDS_WITHOUT_ID = {"create", "list", "guard", "install-check", "capacity", "retention-plan"}
 COMMANDS_WITH_ID = {
     "create-recovery",
     "verify",
@@ -157,6 +157,12 @@ def _dispatch(
             "manifest_sha256": result.manifest_sha256,
             "services_restored": result.services_restored,
         }
+    if command == "capacity":
+        return {"status": "ok", "result": "backup_capacity", **repository.capacity()}
+    if command == "retention-plan":
+        from .bundle_management import BundleManager
+        return {"status": "ok", "result": "retention_preview",
+                **BundleManager(repository).retention_plan()}
     if command == "list":
         backups = repository.list()
         return {

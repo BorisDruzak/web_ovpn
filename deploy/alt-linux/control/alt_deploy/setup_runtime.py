@@ -236,6 +236,28 @@ def source_fingerprint(project, control):
     return digest(hashes)
 
 
+FIRST_BOOT_CHECK = r"""
+import pathlib, subprocess, sys
+def check(args):
+    result = subprocess.run(args, timeout=9, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ''
+if pathlib.Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() != sys.argv[1]:
+    sys.exit(40)
+if check(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value']) != 'yes':
+    sys.exit(41)
+for service, port in (('_ldap', '389'), ('_kerberos', '88')):
+    answer = check(['dig', '+short', '+tries=2', '+time=2', '@192.168.100.11',
+                    service + '._tcp.sosnadmin.local', 'SRV'])
+    if not any(len(fields) == 4 and fields[2] == port and fields[3].lower().endswith('.sosnadmin.local.')
+               for fields in map(str.split, answer.splitlines())):
+        sys.exit(42)
+if check(['curl', '-q', '--fail', '--silent', '--max-time', '7', '--output', '/dev/null',
+          '--write-out', '%{http_code}', 'https://download.basealt.ru/pub/distributions/ALTLinux/p11/branch/x86_64/base/release']) != '200':
+    sys.exit(43)
+print('ready')
+"""
+
+
 class SetupRuntime:
     def __init__(self, settings, *, runner=None):
         self.settings = settings
@@ -270,6 +292,20 @@ class SetupRuntime:
             return result
         except Exception as exc:
             raise fail('setup_previous_run_unresolved', 'Pre-join process and credential absence could not be verified') from exc
+
+    def first_boot(self, machine):
+        from .target_transport import ssh_prefix
+        remote = 'sudo -n /usr/bin/python3 -IB -c ' + shlex.quote(FIRST_BOOT_CHECK) + ' ' + shlex.quote(machine.uuid)
+        rc, output, _ = self.runner(ssh_prefix(self.settings, machine) + [remote],
+                                    environment=dict(os.environ), timeout=48)
+        if rc or output.strip() != 'ready':
+            reasons = {
+                40: ('setup_machine_identity_mismatch', 'Registered workstation UUID changed'),
+                41: ('domain_time_unhealthy', 'Synchronize chronyd with the domain before Setup'),
+                42: ('domain_dns_unhealthy', 'Domain LDAP or Kerberos SRV lookup failed'),
+                43: ('setup_repository_unavailable', 'Approved p11 repository is unavailable'),
+            }
+            raise fail(*reasons.get(rc, ('setup_probe_failed', 'First boot readiness is unavailable')))
 
     def probe(self, machine, user):
         try:

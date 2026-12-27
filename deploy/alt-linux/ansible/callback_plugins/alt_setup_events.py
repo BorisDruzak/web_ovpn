@@ -70,7 +70,8 @@ class CallbackModule(CallbackBase):
                 component = self.role_components.get(role.get_name(), self.component)
         self._start(component)
         self.store.append(self.job_id, safe_task_event(result, component=component, event_type=event_type,
-            diagnostic_binding=self.diagnostic_binding,helper_diagnostic_bindings=self.helper_diagnostic_bindings))
+            diagnostic_binding=self.diagnostic_binding, helper_diagnostic_bindings=self.helper_diagnostic_bindings,
+            semantic=any(c['id'] == 'software.endpoint_agent' for c in self.role_components.values())))
 
     def v2_playbook_on_task_start(self, task, is_conditional):
         self._event(SimpleNamespace(_task=task, _result={}), 'task_start')

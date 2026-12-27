@@ -23,7 +23,7 @@ KRFB_ID = 'remote.krfb'
 def check_endpoint_publication(project, address):
     from .ad_transport import bounded_run
     helper = project/'roles/software_endpoint_agent/files/published_kit.py'
-    rc, _, error = bounded_run(['/usr/bin/python3', '-IB', str(helper), address],
+    rc, output, error = bounded_run(['/usr/bin/python3', '-IB', str(helper), address],
                                environment={'PATH': '/usr/bin:/bin'}, timeout=35)
     if rc:
         errors = {
@@ -35,6 +35,14 @@ def check_endpoint_publication(project, address):
         if code in errors:
             raise fail(code, errors[code])
         raise fail('endpoint_publication_unverified', 'Cannot verify the latest published Endpoint ALT kit')
+    import json
+    try:
+        manifest = json.loads(output)['manifest_sha256']
+        if not re.fullmatch('[a-f0-9]{64}', manifest):
+            raise ValueError
+        return manifest
+    except (ValueError, KeyError, TypeError):
+        raise fail('endpoint_publication_unverified', 'Endpoint publication has no valid identity') from None
 
 
 def installed_vnc_source(plans, machine, binding, run):
@@ -96,9 +104,12 @@ class SetupService:
         self.approved_ous = tuple(approved_ous if approved_ous is not None else config.approved_ous)
         self.machines = machines or MachineRepository(settings)
         self.planner = planner or ConfigurePlanner(settings, machines=self.machines)
+        self.first_boot = None
         if probe is None or prerequisites is None:
             from .setup_runtime import SetupRuntime
             runtime = SetupRuntime(settings)
+            if probe is None:
+                self.first_boot = runtime.first_boot
             probe = probe or runtime.probe
             prerequisites = prerequisites or runtime.prerequisites
             join_admission = join_admission or runtime.join_admission
@@ -201,6 +212,8 @@ class SetupService:
             raise fail('setup_probe_invalid', 'Read-only workstation state cannot be verified')
         if observed['uuid'] != machine.uuid or observed['hostname'].lower() != machine.hostname.lower():
             raise fail('setup_machine_identity_mismatch', 'Observed workstation UUID or hostname differs from registration')
+        if workflow is not None and not observed['trust'] and not observed['domain'] and self.first_boot:
+            self.first_boot(machine)
         if observed['domain'] not in ('', DOMAIN):
             raise fail('domain_conflict', 'Workstation belongs to another domain')
         if observed['local_duplicate']:
@@ -285,7 +298,8 @@ class SetupService:
                     or not package_health_ready(facts)):
                 raise fail('setup_probe_invalid', 'Full Setup component preflight cannot verify machine or package activity')
             if workflow is not None:
-                check_endpoint_publication(self.settings.ansible_project_dir, machine.ip)
+                manifest = check_endpoint_publication(self.settings.ansible_project_dir, machine.ip)
+                payload['prerequisites'] = dict(ready, endpoint_manifest_sha256=manifest)
                 vnc=facts['components'].get(VNC_POLICY_ID)
                 if (not isinstance(vnc,dict) or vnc.get('error_code') is not None
                         or vnc.get('checks',{}).get('backend_verified') is not True

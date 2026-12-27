@@ -157,7 +157,12 @@ class BackupRepository:
                     unique[str(path.absolute())] = path
         return tuple(unique[key] for key in sorted(unique))
 
-    def _check_disk_space(self, paths: Sequence[Path]) -> None:
+    def capacity(self):
+        """Read-only estimate using the same source set and floor as capture."""
+        self._validate_roots()
+        return self._capacity(self._source_paths(component_specs(self.settings)))
+
+    def _capacity(self, paths: Sequence[Path]) -> dict[str, int | bool]:
         inventory = source_inventory(paths)
         source_bytes = sum(
             entry.size for entry in inventory if entry.kind == "regular"
@@ -167,7 +172,12 @@ class BackupRepository:
             free = shutil.disk_usage(self.settings.backup_root).free
         except OSError as exc:
             raise _preflight("Backup free space cannot be inspected") from exc
-        if free < required:
+        return {'source_bytes': source_bytes, 'required_bytes': required, 'free_bytes': free,
+                'shortfall_bytes': max(0, required - free), 'ready': free >= required,
+                'next_capture_at_risk': free < required + source_bytes}
+
+    def _check_disk_space(self, paths: Sequence[Path]) -> None:
+        if not self._capacity(paths)['ready']:
             raise _preflight("Insufficient free space for backup")
 
     def _allocate_backup_id(self) -> tuple[str, Path, Path]:

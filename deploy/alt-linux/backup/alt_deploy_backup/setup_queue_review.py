@@ -43,14 +43,27 @@ class QueueAdmissionReview(MaintenanceReview):
     plan_directory = 'setup-queue-review-plans'
     review_directory = 'setup-queue-reviews'
 
+    def _sealed_pretransaction(self, old, closed):
+        """A fully accounted halted preflight cannot have spawned a join."""
+        from .setup_partial_observation import ENDPOINT, validate_prejoin_compatibility
+        phase = closed['result']['phase']
+        profile = closed['original'].get('profile', {})
+        if phase != 'preflight' and not (phase == 'upgrade' and ENDPOINT in profile.get('components', [])):
+            return False
+        prefix = str((old.job_dir / 'events').relative_to(self.settings.state_root)) + '/'
+        events = [self.io.decode_state_bytes(raw) for name, raw in sorted(closed['files'].items())
+                  if name.startswith(prefix)]
+        validate_prejoin_compatibility(closed['original'], closed['result'], events)
+        return True
+
     def foreign_history(self, old, candidate):
         """Bind immutable foreign history to this candidate, never to a retry."""
         submitted = self.jobs.timestamp(candidate.request['plan']['created_at'])
         cutoff = submitted - timedelta(hours=6)
-        if self.jobs.timestamp(old.status['updated_at']) > cutoff:
-            return None
+        updated = self.jobs.timestamp(old.status['updated_at'])
+        sealed = False
         extra = {}
-        if 'workflow' in old.status:
+        if 'workflow' in old.status and old.status['workflow'].get('current_phase') != 'system':
             if (old.status['workflow'].get('current_phase') != 'final_dns'
                     or submitted - self.jobs.timestamp(old.status['updated_at']) <= timedelta(days=1)):
                 return None
@@ -58,8 +71,13 @@ class QueueAdmissionReview(MaintenanceReview):
         else:
             closed = ClosedFailureEvidence(self.settings, clock=self.clock).load(old.job_id)
             execution = self._read(old.job_dir/'execution.json')
-            if self.jobs.timestamp(execution['finished_at']) > cutoff:
+            ended = self.jobs.timestamp(execution['finished_at'])
+            if max(updated, ended) > submitted:
                 return None
+            if max(updated, ended) > cutoff or not closed['original']['computer']['objects']:
+                sealed = self._sealed_pretransaction(old, closed)
+                if max(updated, ended) > cutoff and not sealed:
+                    return None
             computer = closed['original']['computer']
         original = closed['original']
         incoming = candidate.request['plan']['payload']
@@ -71,7 +89,7 @@ class QueueAdmissionReview(MaintenanceReview):
             raise denied()
         identity = control_module('setup_phases').effective_identity(self.settings, candidate)
         self.distinct_candidate(identity, old.request['identities'], computer)
-        if identity.get('computer_guid') and not computer['objects']:
+        if identity.get('computer_guid') and not computer['objects'] and not sealed:
             # A failed first join can have created a computer after planning.
             directory = control_module('setup').SetupService(self.settings).directory
             computer = directory.computer(old.request['identities']['hostname'])

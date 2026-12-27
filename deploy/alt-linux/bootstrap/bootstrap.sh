@@ -36,6 +36,36 @@ select_p11_mirror() {
     done
 }
 
+prepare_domain_time() {
+    local config=/etc/chrony.conf source=192.168.100.11 temporary attempt
+    # Keep existing sources. Never follow a redirected configuration file.
+    if [[ ! -f "$config" || -L "$config" || $(stat -c %u:%h "$config") != 0:1 ]] ||
+       [[ -n $(find "$config" -maxdepth 0 -perm /022 -print) ]]; then
+        echo "ERROR: unsafe chrony configuration" >&2
+        return 1
+    fi
+    if ! awk -v server="$source" '$1=="server" && $2==server {found=1} END {exit !found}' "$config"; then
+        temporary=$(mktemp /etc/.alt-chrony.XXXXXXXX)
+        cp -p -- "$config" "$temporary"
+        printf '\nserver %s iburst prefer minpoll 5 maxpoll 6\n' "$source" >> "$temporary"
+        if ! chronyd -p -f "$temporary" >/dev/null; then
+            rm -f -- "$temporary"
+            return 1
+        fi
+        mv -T -- "$temporary" "$config"
+        systemctl restart chronyd
+    fi
+    systemctl enable --now chronyd
+    for attempt in {1..30}; do
+        if [[ $(timedatectl show -p NTPSynchronized --value) == yes ]]; then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "ERROR: domain_time_unhealthy, check chronyd and UDP 123 before registration" >&2
+    return 1
+}
+
 validate_alt_workstation() {
     local release
 
@@ -194,6 +224,9 @@ fi
 
 echo "Installing bootstrap dependencies..."
 
+if command -v chronyd >/dev/null; then
+    prepare_domain_time
+fi
 select_p11_mirror
 apt-get update
 
@@ -202,7 +235,11 @@ apt-get install -y \
     openssh-server \
     sudo \
     nftables \
+    chrony \
+    bind-utils \
     curl
+
+prepare_domain_time
 
 echo "Creating Ansible user..."
 

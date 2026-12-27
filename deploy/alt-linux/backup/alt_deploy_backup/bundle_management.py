@@ -407,6 +407,23 @@ class BundleManager:
                     )
             return tuple(summaries)
 
+    def _deployment_pending(self) -> bool:
+        return any(os.path.lexists(path) for path in (
+            self.settings.rollout_marker, self.settings.rollout_permit, self.settings.restore_permit))
+
+    def retention_plan(self):
+        """Suggestions only. Never remove archives or infer operator consent."""
+        from datetime import datetime, timedelta, timezone
+        threshold = (datetime.now(timezone.utc) - timedelta(days=30)).strftime('backup-%Y%m%d')
+        verified = sorted((row for row in self.list() if row.valid and row.verified
+                           and row.rehearsed and row.compatible), key=lambda row: row.backup_id)
+        pending = self._deployment_pending()
+        candidates = [row for row in verified[:-3] if not pending and row.backup_id < threshold
+                      and not self._active_restore_reference(row.backup_id)]
+        return {'keep_recent': 3, 'minimum_age_days': 30, 'deployment_pending': pending,
+                'candidates': [row.backup_id for row in candidates],
+                'reclaimable_bytes': sum(row.size_bytes for row in candidates)}
+
     def _active_restore_reference(self, backup_id: str) -> bool:
         root = self.settings.backup_root / ".restore-transactions"
         if not root.exists() and not root.is_symlink():
@@ -482,6 +499,8 @@ class BundleManager:
                 or metadata.st_dev != root_metadata.st_dev
             ):
                 raise _delete_unsafe("Backup deletion target is unsafe")
+            if self._deployment_pending():
+                raise _delete_unsafe("A rollout or restore is pending")
             if self._active_restore_reference(backup_id):
                 raise _delete_unsafe("Backup is referenced by an active restore")
             deleted_bytes = self._delete_tree(

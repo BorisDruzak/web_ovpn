@@ -18,7 +18,7 @@ from test_setup_service import scenario,UUID,OU
 
 @pytest.fixture
 def full_setup(tmp_path,project,monkeypatch):
-    monkeypatch.setattr('alt_deploy.setup.check_endpoint_publication',lambda *args:None)
+    monkeypatch.setattr('alt_deploy.setup.check_endpoint_publication', lambda *args: 'c'*64)
     setup,machine,user,observed,computer,calls=scenario(tmp_path/'state')
     user['object_sid']='S-1-5-21-1-2-3-1001'
     setup.settings.ansible_project_dir=project;setup.settings.known_hosts_file=tmp_path/'known';setup.settings.private_key_file=tmp_path/'key'
@@ -184,6 +184,7 @@ def test_real_public_configure_binds_one_original_system_claim_and_six_hour_budg
     command_calls=[]
     def runner(command,**kw):
         command_calls.append((command,kw))
+        assert kw['env']['ALT_SETUP_ENDPOINT_MANIFEST'] == 'c'*64
         assert kw['timeout']==21600 and 'ALT_DEPLOY_KRFB_TCP_5900_RESTRICTED_CONFIRMED' not in kw['env']
         parameters=next(v[1:] for v in command if v.startswith('@') and v.endswith('workflow-vars.json'))
         values=json.loads(Path(parameters).read_text())
