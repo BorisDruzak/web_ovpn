@@ -1,288 +1,114 @@
 ---
-- name: Inspect installed Endpoint Agent package
-  ansible.builtin.command:
-    argv: [rpm, -q, --qf, "%{VERSION}-%{RELEASE}", "{{ software_endpoint_agent_catalog.package_name }}"]
-  register: software_endpoint_agent_existing_evr
-  changed_when: false
-  failed_when: false
-
-- name: Inspect Endpoint Agent durable credential
-  ansible.builtin.stat:
-    path: "{{ software_endpoint_agent_credential_path }}"
-    follow: false
-  register: software_endpoint_agent_credential
-  changed_when: false
-
-- name: Classify Endpoint Agent enrollment state
-  ansible.builtin.set_fact:
-    software_endpoint_agent_first_install_required: "{{ software_endpoint_agent_existing_evr.rc != 0 }}"
-    software_endpoint_agent_existing_enrollment_valid: >-
-      {{
-        software_endpoint_agent_existing_evr.rc == 0 and
-        software_endpoint_agent_credential.stat.exists and
-        software_endpoint_agent_credential.stat.isreg and
-        not software_endpoint_agent_credential.stat.islnk and
-        software_endpoint_agent_credential.stat.pw_name == 'endpoint-agent' and
-        software_endpoint_agent_credential.stat.gr_name == 'endpoint-agent' and
-        software_endpoint_agent_credential.stat.mode == '0600'
-      }}
-
-- name: Refuse to replace an incomplete Endpoint Agent enrollment
+- name: Require the original system claim and the preflight publication
   ansible.builtin.assert:
     that:
-      - software_endpoint_agent_existing_enrollment_valid
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_recovery_required
-  when: not software_endpoint_agent_first_install_required
+      - software_profile == 'workstation-full-v1'
+      - alt_setup_workflow_context.phase == 'system'
+      - endpoint_manifest is match('^[a-f0-9]{64}$')
 
-- name: Require an enrollment campaign for Endpoint first installation
-  ansible.builtin.assert:
-    that:
-      - endpoint_enrollment_campaign_id is string
-      - endpoint_enrollment_campaign_id is match('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$')
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_enrollment_campaign_missing
-  when: software_endpoint_agent_first_install_required
-
-- name: Check Gateway DNS before Endpoint first installation
-  ansible.builtin.command:
-    argv: [getent, hosts, endpoint.sosnadmin.local]
-  changed_when: false
-  when: software_endpoint_agent_first_install_required
-
-- name: Check Endpoint fingerprint extraction tools
-  ansible.builtin.command:
-    argv: [sh, -c, "command -v rpm2cpio >/dev/null && command -v cpio >/dev/null"]
-  register: software_endpoint_agent_fingerprint_tools
-  changed_when: false
-  failed_when: false
-  when: software_endpoint_agent_first_install_required
-
-- name: Require Endpoint fingerprint extraction tools
-  ansible.builtin.assert:
-    that:
-      - software_endpoint_agent_fingerprint_tools.rc == 0
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_fingerprint_tools_missing
-  when: software_endpoint_agent_first_install_required
-
-- name: Inspect approved Endpoint Agent RPM on controller
-  ansible.builtin.stat:
-    path: "{{ software_endpoint_agent_catalog.artifact_path }}"
-    get_checksum: true
-    checksum_algorithm: sha256
-  delegate_to: localhost
-  become: false
-  register: software_endpoint_agent_artifact
-  no_log: true
-  when: software_endpoint_agent_first_install_required
-
-- name: Validate approved Endpoint Agent RPM
-  ansible.builtin.assert:
-    that:
-      - software_endpoint_agent_artifact.stat.exists
-      - software_endpoint_agent_artifact.stat.isreg
-      - software_endpoint_agent_artifact.stat.checksum == software_endpoint_agent_catalog.sha256
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_artifact_invalid
-  no_log: true
-  when: software_endpoint_agent_first_install_required
-
-- name: Inspect approved Endpoint Agent RPM metadata on controller
-  ansible.builtin.command:
-    argv: [rpm, -qp, --qf, "%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}", "{{ software_endpoint_agent_catalog.artifact_path }}"]
-  delegate_to: localhost
-  become: false
-  register: software_endpoint_agent_artifact_metadata
-  changed_when: false
-  no_log: true
-  when: software_endpoint_agent_first_install_required
-
-- name: Require approved Endpoint Agent RPM metadata
-  ansible.builtin.assert:
-    that:
-      - software_endpoint_agent_artifact_metadata.stdout | trim == software_endpoint_agent_catalog.package_name ~ '|' ~ software_endpoint_agent_catalog.package_evr ~ '|' ~ software_endpoint_agent_catalog.architecture
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_rpm_metadata_invalid
-  no_log: true
-  when: software_endpoint_agent_first_install_required
-
-- name: Enroll Endpoint Agent from the approved RPM
+- name: Stage and install the approved pair once
   block:
-    - name: Create protected Endpoint Agent staging directory
+    - name: Reserve private controller staging
       ansible.builtin.tempfile:
         state: directory
-        path: /var/tmp
-        prefix: endpoint-agent-first-install-
-      register: software_endpoint_agent_tempdir
+        prefix: alt-endpoint-
+      delegate_to: localhost
+      become: false
+      register: endpoint_local
 
-    - name: Set permissions for Endpoint Agent staging directory
-      ansible.builtin.file:
-        path: "{{ software_endpoint_agent_tempdir.path }}"
-        owner: root
-        group: root
-        mode: "0700"
-
-    - name: Copy approved Endpoint Agent RPM
-      ansible.builtin.copy:
-        src: "{{ software_endpoint_agent_catalog.artifact_path }}"
-        dest: "{{ software_endpoint_agent_tempdir.path }}/endpoint-agent.rpm"
-        owner: root
-        group: root
-        mode: "0600"
-
-    - name: Derive hardware fingerprint from the exact RPM payload
+    - name: Verify the release key, signatures and all package hashes
       ansible.builtin.command:
-        expand_argument_vars: false
-        argv:
-          - /usr/bin/python3
-          - -c
-          - |
-            import os
-            from pathlib import Path
-            import subprocess
-            import sys
-            staging = Path(sys.argv[1])
-            extraction = staging / 'fingerprint'
-            extraction.mkdir(mode=0o700, exist_ok=True)
-            payload = staging / 'payload.cpio'
-            with payload.open('xb') as output:
-                subprocess.run(['rpm2cpio', str(staging / 'endpoint-agent.rpm')], stdout=output, check=True)
-            with payload.open('rb') as source:
-                subprocess.run(['cpio', '-idm', '--quiet', './usr/lib64/endpoint-agent/release-bundle/*'], stdin=source, cwd=extraction, check=True)
-            binary = str(extraction / 'usr/lib64/endpoint-agent/release-bundle/pc_agent/pc_agent')
-            os.execv(binary, [binary, '--print-hardware-fingerprint'])
-          - "{{ software_endpoint_agent_tempdir.path }}"
-      register: software_endpoint_agent_fingerprint
+        argv: [/usr/bin/python3, -IB, "{{ endpoint_publication_helper }}", "{{ inventory_hostname }}",
+               --expected, "{{ endpoint_manifest }}", --prepare, "{{ endpoint_local.path }}"]
+      delegate_to: localhost
+      become: false
+      register: endpoint_download
       changed_when: false
 
-    - name: Require canonical Endpoint Agent hardware fingerprint
-      ansible.builtin.assert:
-        that:
-          - software_endpoint_agent_fingerprint.stdout | trim is match('^sha256:[0-9a-f]{64}$')
-        fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_fingerprint_invalid
+    - name: Record verified filenames
+      ansible.builtin.set_fact:
+        endpoint_kit: "{{ endpoint_download.stdout | from_json }}"
 
-    - name: Create protected Endpoint Agent bootstrap directory
+    - name: Reserve private workstation staging
+      ansible.builtin.tempfile:
+        state: directory
+        path: /opt
+        prefix: alt-endpoint-
+      register: endpoint_remote
+
+    - name: Transfer the verified installer and both RPMs
+      ansible.builtin.copy:
+        src: "{{ endpoint_local.path }}/{{ item }}"
+        dest: "{{ endpoint_remote.path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "{{ '0700' if item == 'endpoint-agent-setup' else '0600' }}"
+      loop: ["{{ endpoint_kit.core }}", "{{ endpoint_kit.sensor }}", endpoint-rpm-release.asc, endpoint-agent-setup, native-kit-manifest.json]
+
+    - name: Refuse intervening installs or incomplete enrollment
+      ansible.builtin.script: "{{ role_path }}/files/target_state.py clean"
+      args:
+        executable: /usr/bin/python3
+      register: endpoint_identity
+      changed_when: false
+
+    - name: Recheck publication and campaign before provisioning
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -IB, "{{ endpoint_publication_helper }}", "{{ inventory_hostname }}",
+               --expected, "{{ endpoint_manifest }}"]
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Prepare the canonical native configuration directory
       ansible.builtin.file:
-        path: "{{ software_endpoint_agent_bootstrap_dir }}"
+        path: /etc/endpoint-agent
         state: directory
         owner: root
         group: root
-        mode: "0700"
+        mode: "0755"
 
-    - name: Install Endpoint Gateway CA bootstrap file
+    - name: Provision the organization trust anchor
       ansible.builtin.copy:
-        src: "{{ software_endpoint_agent_ca_source }}"
-        dest: "{{ software_endpoint_agent_bootstrap_dir }}/ca.crt"
+        src: "{{ endpoint_public_ca }}"
+        dest: /etc/endpoint-agent/ca.crt
         owner: root
         group: root
         mode: "0600"
+        force: false
 
-    - name: Install host-specific Endpoint installation ID
-      ansible.builtin.copy:
-        content: "endpoint-{{ inventory_hostname }}\n"
-        dest: "{{ software_endpoint_agent_bootstrap_dir }}/installation-id"
+    - name: Assign a fresh Endpoint installation identity
+      ansible.builtin.template:
+        src: config.yaml.j2
+        dest: /etc/endpoint-agent/config.yaml
         owner: root
         group: root
         mode: "0600"
+        force: false
 
-    - name: Issue one-time Endpoint enrollment claim
-      ansible.builtin.uri:
-        url: "{{ software_endpoint_agent_gateway_url }}/api/v1/provisioning/install-claims"
-        method: POST
-        headers:
-          Authorization: "Bearer {{ vault_endpoint_provisioning_token }}"
-        body_format: json
-        body:
-          campaign_id: "{{ endpoint_enrollment_campaign_id }}"
-          install_session_id: "endpoint-{{ inventory_hostname }}"
-          hardware_fingerprint: "{{ software_endpoint_agent_fingerprint.stdout | trim }}"
-        status_code: 201
-        return_content: true
-        validate_certs: true
-        ca_path: "{{ software_endpoint_agent_ca_source }}"
-        use_proxy: false
-      delegate_to: localhost
-      become: false
-      register: software_endpoint_agent_claim
-      no_log: true
-
-    - name: Validate one-time Endpoint enrollment claim response
-      ansible.builtin.assert:
-        that:
-          - software_endpoint_agent_claim.json.install_session_id == 'endpoint-' ~ inventory_hostname
-          - software_endpoint_agent_claim.json.claim is match('^ic_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$')
-        fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_claim_invalid
-      no_log: true
-
-    - name: Install one-time Endpoint enrollment claim
-      ansible.builtin.copy:
-        content: "{{ software_endpoint_agent_claim.json.claim }}"
-        dest: "{{ software_endpoint_agent_bootstrap_dir }}/provisioning-claim"
-        owner: root
-        group: root
-        mode: "0600"
-      no_log: true
-
-    - name: Install Endpoint Agent RPM immediately after claim issuance
+    - name: Run native Setup once and preserve any pending state for review
       ansible.builtin.command:
-        argv: [rpm, -Uvh, "{{ software_endpoint_agent_tempdir.path }}/endpoint-agent.rpm"]
-      register: software_endpoint_agent_install
-      changed_when: software_endpoint_agent_install.rc == 0
+        chdir: "{{ endpoint_remote.path }}"
+        argv: [./endpoint-agent-setup, install, --core-rpm, "./{{ endpoint_kit.core }}",
+               --user-sensor-rpm, "./{{ endpoint_kit.sensor }}", --public-key, ./endpoint-rpm-release.asc]
+      no_log: true
 
-    - name: Wait for Endpoint enrollment completion and claim finalization
-      ansible.builtin.command:
-        expand_argument_vars: false
-        argv:
-          - /usr/bin/python3
-          - -c
-          - |
-            import os
-            import sys
-            credential, bootstrap_claim, installed_claim = sys.argv[1:]
-            sys.exit(0 if os.path.isfile(credential) and not os.path.exists(bootstrap_claim) and not os.path.exists(installed_claim) else 1)
-          - "{{ software_endpoint_agent_credential_path }}"
-          - "{{ software_endpoint_agent_bootstrap_dir }}/provisioning-claim"
-          - /etc/endpoint-agent/provisioning-claim
-      register: software_endpoint_agent_enrollment
-      retries: "{{ software_endpoint_agent_enrollment_retries }}"
-      delay: "{{ software_endpoint_agent_enrollment_delay }}"
-      until: software_endpoint_agent_enrollment.rc == 0
+    - name: Verify both installed versions, service and credential metadata
+      ansible.builtin.script: "{{ role_path }}/files/target_state.py {{ endpoint_kit.evr }}"
+      args:
+        executable: /usr/bin/python3
       changed_when: false
   always:
-    - name: Remove Endpoint Agent staging directory
+    - name: Release controller staging
       ansible.builtin.file:
-        path: "{{ software_endpoint_agent_tempdir.path | default('') }}"
+        path: "{{ endpoint_local.path }}"
         state: absent
-      when: software_endpoint_agent_tempdir is defined
-  when: software_endpoint_agent_first_install_required
+      delegate_to: localhost
+      become: false
+      when: endpoint_local.path is defined
 
-- name: Verify Endpoint Agent durable credential
-  ansible.builtin.stat:
-    path: "{{ software_endpoint_agent_credential_path }}"
-    follow: false
-  register: software_endpoint_agent_verified_credential
-  changed_when: false
-
-- name: Verify Endpoint Agent services
-  ansible.builtin.command:
-    argv:
-      - systemctl
-      - is-active
-      - endpoint-agent.service
-      - endpoint-agent-update.path
-      - endpoint-agent-finalize.path
-  register: software_endpoint_agent_services
-  changed_when: false
-
-- name: Require verified Endpoint Agent installation
-  ansible.builtin.assert:
-    that:
-      - software_endpoint_agent_verified_credential.stat.exists
-      - software_endpoint_agent_verified_credential.stat.isreg
-      - not software_endpoint_agent_verified_credential.stat.islnk
-      - software_endpoint_agent_verified_credential.stat.pw_name == 'endpoint-agent'
-      - software_endpoint_agent_verified_credential.stat.gr_name == 'endpoint-agent'
-      - software_endpoint_agent_verified_credential.stat.mode == '0600'
-      - software_endpoint_agent_services.rc == 0
-    fail_msg: ALT_PREFLIGHT_FAILURE:endpoint_agent_install_verification_failed
-
-- name: Publish Endpoint Agent verification fact
-  ansible.builtin.set_fact:
-    endpoint_agent_verified: true
-    endpoint_agent_version: "{{ software_endpoint_agent_existing_evr.stdout | trim if not software_endpoint_agent_first_install_required else software_endpoint_agent_catalog.package_evr }}"
+    - name: Release target staging
+      ansible.builtin.file:
+        path: "{{ endpoint_remote.path }}"
+        state: absent
+      when: endpoint_remote.path is defined

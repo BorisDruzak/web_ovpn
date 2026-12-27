@@ -83,8 +83,8 @@ def test_all_existing_desktop_destinations_are_inspected_before_copy():
     env = NativeEnvironment()
     env.filters['regex_replace'] = lambda value, pattern, replacement: re.sub(pattern, replacement, value)
     result = env.from_string(inspection['loop']).render(desktop_shortcuts_user_desktop_name='Desktop',
-                desktop_shortcuts_nextcloud_entry='nextcloud.desktop', desktop_shortcuts_selected_entries=['office.desktop', 'browser.desktop'])
-    assert result == ['Desktop', '.config', '.config/autostart', '.config/autostart/nextcloud.desktop',
+                desktop_shortcuts_selected_entries=['office.desktop', 'browser.desktop'])
+    assert result == ['Desktop',
                       'Desktop/office.desktop', 'Desktop/browser.desktop']
     assert inspection['ansible.builtin.stat']['follow'] is False
     names = [t['name'] for t in tasks]

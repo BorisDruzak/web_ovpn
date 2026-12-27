@@ -18,7 +18,7 @@ def test_fixed_initial_playbook_defers_every_later_phase_and_never_joins_after_p
     executable,project,env=ansible_runtime;trace=project/'called.jsonl';output=project/'configure-result.json'
     roles=['manual_preflight','workstation_identity','remote_access_policy','prejoin_upgrade','workstation_base',
         'alt_group_policy_prerequisites','workstation_network','domain_join','alt_group_policy_client','domain_login_baseline',
-        'plasma_baseline','standard_software','government_ca','desktop_shortcuts','remote_access_krfb','domain_verify',
+        'plasma_baseline','standard_software','software_endpoint_agent','government_ca','desktop_shortcuts','remote_access_krfb','domain_verify',
         'kwallet_empty_name_repair','workstation_final_dns']
     for role in roles:
         tasks=[{'ansible.builtin.command':{'argv':[sys.executable,'-c',
@@ -30,6 +30,7 @@ def test_fixed_initial_playbook_defers_every_later_phase_and_never_joins_after_p
             'domain_join':True,'sssd':True,'domain_user_lookup':True,'home_creation':True}}})
         if role=='alt_group_policy_client':tasks.append({'ansible.builtin.set_fact':{'alt_group_policy_machine_updated':True}})
         (project/'roles'/role/'tasks/main.yml').write_text(yaml.safe_dump(tasks))
+    (project/'roles/software_endpoint_agent/tasks/preflight.yml').write_text('[]')
     (project/'roles/remote_access_krfb/tasks/system.yml').write_text(yaml.safe_dump([
         {'ansible.builtin.command':{'argv':[sys.executable,'-c','from pathlib import Path;Path('+repr(str(trace))+').open("a").write("krfb_system_package\\n")']}}]))
     catalog=ComponentCatalog.load(project);workflow=build_workflow_plan(catalog,{'servers':['192.0.2.53']})
@@ -51,11 +52,13 @@ def test_fixed_initial_playbook_defers_every_later_phase_and_never_joins_after_p
     calls=trace.read_text().splitlines() if trace.exists() else []
     if case in ('policy_failure','missing_context'):assert 'domain_join' not in calls
     if case=='complete':
+        assert calls.count('software_endpoint_agent')==1
         assert calls.index('remote_access_policy')<calls.index('prejoin_upgrade')<calls.index('krfb_system_package')<calls.index('domain_join')
         assert not set(calls)&{'desktop_shortcuts','remote_access_krfb','kwallet_empty_name_repair','workstation_final_dns'}
         result=json.loads(output.read_text());deferred=result['components']['workflow_deferred']
         assert deferred=={'schema_version':1,'status':'deferred','user':workflow['phases'][1]['component_ids'],
                           'final_dns':workflow['phases'][2]['component_ids']}
     if case=='legacy':
+        assert 'software_endpoint_agent' not in calls
         assert 'remote_access_policy' not in calls and 'krfb_system_package' not in calls and 'desktop_shortcuts' in calls
         assert 'workflow_deferred' not in json.loads(output.read_text())['components']

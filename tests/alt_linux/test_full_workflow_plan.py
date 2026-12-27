@@ -15,8 +15,17 @@ def test_complete_profile_preserves_all_four_legacy_declarations():
     document=yaml.safe_load((SOURCE/'group_vars/software_catalog.yml').read_text())
     profiles=document['setup_catalog']['profiles']
     old=[p for p in profiles if p['id']!='workstation-full-v1']
-    assert hashlib.sha256(json.dumps(old,sort_keys=True,separators=(',',':')).encode()).hexdigest()=='6dd71b909ed4b17939b488a4e63340118b822340592d1d7cfc82ae49d761044f'
+    assert hashlib.sha256(json.dumps(old,sort_keys=True,separators=(',',':')).encode()).hexdigest()=='0ebbd3a1c1d2c8aed795f9ec9c409df6f1d3491fd218f435116957f30028a2aa'
+    # Reconstruct the prior declarations to guard against any unrelated change.
+    original=copy.deepcopy(old)
+    for entry in original:
+        components=entry['components']
+        assert 'software.nextcloud' not in components
+        if entry['id']!='base':
+            components.insert(components.index('software.directum'),'software.nextcloud')
+    assert hashlib.sha256(json.dumps(original,sort_keys=True,separators=(',',':')).encode()).hexdigest()=='6dd71b909ed4b17939b488a4e63340118b822340592d1d7cfc82ae49d761044f'
     profile=ComponentCatalog.load(SOURCE).profile('workstation-full-v1')
+    assert 'software.endpoint_agent' in profile['components']
     assert profile['workflow']=='complete_workstation_v1' and profile['version']==1
     assert profile['optional_components']==[] and len(profile['components'])==17
 

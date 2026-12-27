@@ -20,6 +20,23 @@ VNC_POLICY_ID = 'remote.vnc_policy'
 KRFB_ID = 'remote.krfb'
 
 
+def check_endpoint_publication(project, address):
+    from .ad_transport import bounded_run
+    helper = project/'roles/software_endpoint_agent/files/published_kit.py'
+    rc, _, error = bounded_run(['/usr/bin/python3', '-IB', str(helper), address],
+                               environment={'PATH': '/usr/bin:/bin'}, timeout=35)
+    if rc:
+        errors = {
+            'endpoint_no_matching_campaign': 'No active Endpoint campaign matches this IP and the latest ALT publication',
+            'endpoint_ambiguous_campaign': 'Multiple Endpoint campaigns match the latest ALT publication',
+            'endpoint_manual_policy': 'Unattended Endpoint Setup requires an automatic enrollment campaign',
+        }
+        code = error.strip()
+        if code in errors:
+            raise fail(code, errors[code])
+        raise fail('endpoint_publication_unverified', 'Cannot verify the latest published Endpoint ALT kit')
+
+
 def installed_vnc_source(plans, machine, binding, run):
     """Recover provenance for observation only. Never authorize execution from history."""
     from .full_workflow import PROFILE
@@ -268,6 +285,7 @@ class SetupService:
                     or not package_health_ready(facts)):
                 raise fail('setup_probe_invalid', 'Full Setup component preflight cannot verify machine or package activity')
             if workflow is not None:
+                check_endpoint_publication(self.settings.ansible_project_dir, machine.ip)
                 vnc=facts['components'].get(VNC_POLICY_ID)
                 if (not isinstance(vnc,dict) or vnc.get('error_code') is not None
                         or vnc.get('checks',{}).get('backend_verified') is not True

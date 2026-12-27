@@ -14,7 +14,7 @@ MACHINE, USER, COMPUTER = (str(uuid.UUID(int=n)) for n in (1001, 1002, 1003))
 JOB = 'job-20261015T000000Z-12345678'
 MAC = '02:00:00:00:00:11'
 PHASES=[{'id':'system','component_ids':['remote.vnc_policy','system.base','domain.ready','desktop.plasma',
-    'software.browser','software.onlyoffice','software.nextcloud','software.directum','software.cryptopro',
+    'software.browser','software.onlyoffice','software.endpoint_agent','software.directum','software.cryptopro',
     'software.cades','software.gosplugin','software.vkworkspace','certificates.government'],'budget_seconds':21600},
     {'id':'user','component_ids':['remote.krfb','desktop.kwallet_repair','desktop.shortcuts'],'budget_seconds':5400},
     {'id':'final_dns','component_ids':['network.final_dns'],'budget_seconds':300}]

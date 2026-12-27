@@ -59,11 +59,11 @@ def test_sss_identity_keeps_its_domain_uid_and_home():
     assert value == {'name':'employee','uid':2000,'gid':2001,'home':'/home/REALM/employee'}
 
 
-def test_current_machine_gpo_owns_selected_launchers_and_autostart():
+def test_current_machine_gpo_owns_selected_launchers_only():
     receipt, rows = fixture()
     result = module().select_policy(receipt, UUID, cache(rows), ['office.desktop'])
     assert result['source'] == 'gpo'
-    assert len(result['shortcuts']) == 3
+    assert len(result['shortcuts']) == 2
 
 
 @pytest.mark.parametrize('fault', ['wrong_machine', 'missing_gpo', 'missing_item', 'foreign_source',
@@ -146,14 +146,14 @@ def test_only_exact_legacy_home_symlink_is_eligible_for_cleanup(tmp_path):
 @pytest.mark.parametrize('setting', ['OnlyShowIn=GNOME;', 'NotShowIn=KDE;',
     'TryExec=/not/a/real/program', 'X-GNOME-Autostart-enabled=false',
     'X-systemd-skip=true', 'AutostartCondition=GSettings missing setting'])
-def test_suppressed_nextcloud_autostart_is_not_verified(tmp_path, setting):
+def test_unrelated_nextcloud_autostart_is_ignored(tmp_path, setting):
     m = module()
     receipt, rows = fixture()
     policy = m.select_policy(receipt, UUID, cache(rows), ['office.desktop'])
     write_profile(tmp_path, rows)
     autostart = tmp_path/'.config/autostart/nextcloud-client.desktop'
     autostart.write_text(autostart.read_text()+setting+'\n')
-    with pytest.raises(ValueError): m.verify_profile(policy, tmp_path, os.getuid(), 'Рабочий стол')
+    m.verify_profile(policy, tmp_path, os.getuid(), 'Рабочий стол')
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX profile metadata required')

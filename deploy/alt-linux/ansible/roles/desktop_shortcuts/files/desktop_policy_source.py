@@ -69,7 +69,7 @@ def select_policy(receipt, machine_uuid, cache_text, entries):
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError('invalid machine shortcut policy cache')
     wanted = ['%DESKTOPDIR%/'+e.removesuffix('.desktop') for e in entries]
-    wanted += ['%HOME%/.config/autostart/nextcloud-client', '%DESKTOPDIR%/'+HOME_LINK]
+    wanted += ['%DESKTOPDIR%/'+HOME_LINK]
     selected = []
     for dest in wanted:
         matches = [row for row in rows if destination(row.get('dest')) == dest]
@@ -91,8 +91,6 @@ def select_policy(receipt, machine_uuid, cache_text, entries):
                 raise ValueError('home-folder shortcut is not a per-user home link')
         elif row.get('type') != 'FILESYSTEM' or not row['path'].startswith('/'):
             raise ValueError('managed application target is not an absolute executable')
-        if dest.startswith('%HOME%/') and row['path'] != '/usr/bin/nextcloud':
-            raise ValueError('Nextcloud autostart points to another program')
         selected.append(dict(row, normalized_destination=dest))
     return {'source': 'gpo', 'gpo_id': gpo_id, 'shortcuts': selected}
 
@@ -116,9 +114,8 @@ def verify_profile(policy, base, uid, desktop_name, *, skel=False):
     desktop = base/desktop_name
     for row in policy['shortcuts']:
         dest = row['normalized_destination']
-        target = (desktop/(dest.split('/')[-1]+'.desktop') if dest.startswith('%DESKTOPDIR%/')
-                  else base/'.config/autostart/nextcloud-client.desktop')
-        protected(target, uid, executable=dest.startswith('%DESKTOPDIR%/'))
+        target = desktop/(dest.split('/')[-1]+'.desktop')
+        protected(target, uid, executable=True)
         cfg = configparser.RawConfigParser(strict=False)
         cfg.optionxform = str
         cfg.read_string(target.read_text(encoding='utf-8'))
@@ -134,12 +131,6 @@ def verify_profile(policy, base, uid, desktop_name, *, skel=False):
         attempt = actual.get('TryExec', '')
         if attempt and not (shutil.which(attempt, path='/usr/bin:/bin:/usr/sbin:/sbin')):
             raise ValueError('managed launcher TryExec is unavailable')
-        if dest.startswith('%HOME%/'):
-            if (actual.get('X-GNOME-Autostart-enabled', 'true').lower() in ('false', '0')
-                    or actual.get('X-systemd-skip', 'false').lower() in ('true', '1')
-                    or actual.get('X-KDE-autostart-disabled', 'false').lower() in ('true', '1')
-                    or actual.get('AutostartCondition') or actual.get('X-KDE-autostart-condition')):
-                raise ValueError('Nextcloud autostart is disabled or conditional')
         if row['type'] == 'URL':
             expected = row['path'] if skel else row['path'].replace('%HOME%', str(base).rstrip('/')+'/')
             if actual.get('Type') != 'Link' or actual.get('URL') != expected:

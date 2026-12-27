@@ -221,8 +221,11 @@ def test_login_baseline_owns_pam_write_and_precedes_software_remote_and_verifica
     roles=[task for task in flatten(phase) if 'ansible.builtin.include_role' in task]
     managed=[task for task in roles if task['name'] in (
         'Prepare direct authenticated VNC policy before upgrade or join',
-        'Install KRFB only for the later genuine user phase')]
-    assert len(managed)==2 and all(t['when']==["software_profile == 'workstation-full-v1'"] for t in managed)
+        'Install KRFB only for the later genuine user phase',
+        'Check Endpoint publication and campaign before the first change',
+        'Install published Endpoint Agent through native Setup')]
+    assert len(managed)==4
+    assert all(t['when']==["software_profile == 'workstation-full-v1'"] for t in managed)
     names = [task["ansible.builtin.include_role"]["name"] for task in roles if task not in managed]
     assert names == ["manual_preflight", "workstation_identity", "prejoin_upgrade", "workstation_base",
                      "alt_group_policy_prerequisites", "workstation_network", "domain_join",

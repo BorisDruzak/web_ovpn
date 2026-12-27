@@ -1,0 +1,13 @@
+[Unit]
+Description=Local ALT publication lookup for nginx
+
+[Socket]
+ListenStream=/run/alt-publication.sock
+SocketUser=www-data
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

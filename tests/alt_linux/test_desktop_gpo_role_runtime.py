@@ -38,7 +38,7 @@ def test_role_writes_only_ansible_owned_launchers(tmp_path, source):
             p.write_text('[Desktop Entry]\nType=Application\nName=GPO owned\nExec=/bin/true\nX-GPO-Test=keep\n')
             managed.append(p)
     apps.mkdir()
-    for name in ('office.desktop', 'nextcloud-client.desktop'):
+    for name in ('office.desktop',):
         (apps/name).write_text('[Desktop Entry]\nType=Application\nName=Distro default\nExec=/bin/true\n')
     before = {str(p): p.read_bytes() for p in managed}
     if source == 'stale':
@@ -58,11 +58,9 @@ def test_role_writes_only_ansible_owned_launchers(tmp_path, source):
                     task[module][key] = value.replace('/usr/local/libexec', str(tmp_path/'libexec'), 1)
     variables = {'role_path': str(ROLE), 'ansible_python_interpreter': sys.executable,
                  'desktop_shortcuts_policy_source': result,
-                 'desktop_shortcuts_selected_entries': ['office.desktop', 'nextcloud-client.desktop'],
+                 'desktop_shortcuts_selected_entries': ['office.desktop'],
                  'desktop_shortcuts_skel_dir': str(skel/'Desktop'),
                  'desktop_shortcuts_applications_dir': str(apps),
-                 'desktop_shortcuts_nextcloud_autostart_dir': str(skel/'.config/autostart'),
-                 'desktop_shortcuts_nextcloud_entry': 'nextcloud-client.desktop',
                  'desktop_shortcuts_user_desktop_name': 'Desktop',
                  'desktop_shortcuts_relative_links': [{'name': 'Home', 'src': '..'}],
                  'desktop_shortcuts_user_home': {'stat': {'exists': True}},
@@ -86,6 +84,9 @@ def test_role_writes_only_ansible_owned_launchers(tmp_path, source):
             assert not (home/'Desktop/Home').exists()
     else:
         assert (home/'Desktop/office.desktop').read_bytes() == (apps/'office.desktop').read_bytes()
+    for path in managed:
+        if 'nextcloud' in path.name:
+            assert path.read_bytes() == before[str(path)]
     again = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
     assert again.returncode == 0, again.stdout+again.stderr
     assert 'changed=0' in again.stdout

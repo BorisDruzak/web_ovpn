@@ -1,0 +1,18 @@
+---
+- name: Check admission for this IP and the newest public kit
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, -IB, "{{ endpoint_publication_helper }}", "{{ inventory_hostname }}"]
+  delegate_to: localhost
+  become: false
+  register: endpoint_lookup
+  changed_when: false
+
+- name: Pin the approved publication for the system phase
+  ansible.builtin.set_fact:
+    endpoint_manifest: "{{ (endpoint_lookup.stdout | from_json).manifest_sha256 }}"
+
+- name: Require a clean installation before changing the workstation
+  ansible.builtin.script: "{{ role_path }}/files/target_state.py clean"
+  args:
+    executable: /usr/bin/python3
+  changed_when: false

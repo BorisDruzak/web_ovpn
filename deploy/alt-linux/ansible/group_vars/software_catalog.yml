@@ -32,11 +32,6 @@ software_catalog:
     desktop_entry: /usr/share/applications/vkworkspace.desktop
     download_size_bytes: 377133320
     installed_size_bytes: 1164975020
-  nextcloud_desktop:
-    enabled: true
-    source: alt-repository
-    packages: [nextcloud-client, nextcloud-client-kde]
-    executable: /usr/bin/nextcloud
   directum:
     enabled: true
     source: rpm
@@ -168,15 +163,15 @@ setup_catalog:
       execution: {role: software_onlyoffice, operation: software, scope: system, requires_domain: true, requires_user_home: false, requires_reboot: false, retry_policy: idempotent}
       preflight: {recipe: artifact, artifact_key: onlyoffice}
       verification: {recipe: package, functional_verification_required: false}
-    - id: software.nextcloud
+    - id: software.endpoint_agent
       version: 1
-      name: Nextcloud Desktop
+      name: Endpoint Agent Linux
       category: applications
       supported_os: [alt-kworkstation-11]
       dependencies: [system.base, domain.ready]
-      execution: {role: software_nextcloud_desktop, operation: software, scope: system, requires_domain: true, requires_user_home: false, requires_reboot: false, retry_policy: idempotent}
-      preflight: {recipe: artifact, artifact_key: nextcloud_desktop}
-      verification: {recipe: package, functional_verification_required: false}
+      execution: {role: software_endpoint_agent, operation: configure, scope: system, requires_domain: true, requires_user_home: false, requires_reboot: false, retry_policy: guarded}
+      preflight: {recipe: system}
+      verification: {recipe: endpoint_agent, functional_verification_required: false}
     - id: software.directum
       version: 1
       name: Directum WebAccessAgent
@@ -242,10 +237,10 @@ setup_catalog:
       verification: {recipe: kwallet, functional_verification_required: false}
     - id: desktop.shortcuts
       version: 1
-      name: Application shortcuts and Nextcloud autostart
+      name: Application shortcuts
       category: desktop
       supported_os: [alt-kworkstation-11]
-      dependencies: [domain.ready, software.browser, software.onlyoffice, software.nextcloud]
+      dependencies: [domain.ready, software.browser, software.onlyoffice]
       execution: {role: desktop_shortcuts, operation: configure, scope: system_and_user, requires_domain: true, requires_user_home: true, requires_reboot: false, retry_policy: idempotent}
       preflight: {recipe: user_home}
       verification: {recipe: shortcuts, functional_verification_required: false}
@@ -286,25 +281,25 @@ setup_catalog:
     - id: core-apps
       version: 1
       name: Legacy core applications with signature suite
-      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.nextcloud, software.directum, software.cryptopro, software.cades, software.gosplugin, certificates.government, desktop.shortcuts]
+      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.directum, software.cryptopro, software.cades, software.gosplugin, certificates.government, desktop.shortcuts]
       optional_components: [remote.krfb]
       confirmation_policy: sha256
     - id: office-standard-v1
       version: 1
       name: Office standard without signature suite
-      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.nextcloud, software.directum, certificates.government, desktop.shortcuts]
+      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.directum, certificates.government, desktop.shortcuts]
       optional_components: [remote.krfb]
       confirmation_policy: sha256
     - id: office-signature-v1
       version: 1
       name: Office with signature suite
-      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.nextcloud, software.directum, software.cryptopro, software.cades, software.gosplugin, certificates.government, desktop.shortcuts]
+      components: [system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.directum, software.cryptopro, software.cades, software.gosplugin, certificates.government, desktop.shortcuts]
       optional_components: [remote.krfb]
       confirmation_policy: sha256
     - id: workstation-full-v1
       version: 1
       name: Complete workstation
       workflow: complete_workstation_v1
-      components: [remote.vnc_policy, system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.nextcloud, software.directum, software.cryptopro, software.cades, software.gosplugin, software.vkworkspace, certificates.government, remote.krfb, desktop.kwallet_repair, desktop.shortcuts, network.final_dns]
+      components: [remote.vnc_policy, system.base, domain.ready, desktop.plasma, software.browser, software.onlyoffice, software.endpoint_agent, software.directum, software.cryptopro, software.cades, software.gosplugin, software.vkworkspace, certificates.government, remote.krfb, desktop.kwallet_repair, desktop.shortcuts, network.final_dns]
       optional_components: []
       confirmation_policy: sha256

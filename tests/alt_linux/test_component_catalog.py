@@ -16,7 +16,7 @@ from alt_deploy.component_catalog import ComponentCatalog
 from alt_deploy.errors import ControlError
 
 SOURCE = ROOT / 'deploy/alt-linux/ansible'
-SOFTWARE = ['software.browser', 'software.onlyoffice', 'software.nextcloud',
+SOFTWARE = ['software.browser', 'software.onlyoffice',
             'software.directum', 'software.cryptopro', 'software.cades', 'software.gosplugin']
 
 
@@ -41,6 +41,8 @@ def edit(project, change):
 def test_catalog_initial_profiles():
     catalog = ComponentCatalog.load(SOURCE)
     assert len(catalog.components()) == 17
+    assert 'software.endpoint_agent' in catalog.profile('workstation-full-v1')['components']
+    assert all('software.nextcloud' not in p['components'] for p in catalog.profiles())
     assert catalog.version == 1
     assert len(catalog.fingerprint) == 64
     core = catalog.profile('core-apps')
@@ -50,7 +52,7 @@ def test_catalog_initial_profiles():
     assert 'remote.krfb' in core['optional_components']
     assert not any(c.startswith('software.') for c in catalog.profile('base')['components'])
     standard = catalog.profile('office-standard-v1')
-    assert [c for c in standard['components'] if c.startswith('software.')] == SOFTWARE[:4]
+    assert [c for c in standard['components'] if c.startswith('software.')] == SOFTWARE[:3]
     assert catalog.profile('office-signature-v1')['components'] == core['components']
     assert catalog.component('domain.ready')['execution']['adapter'] == 'legacy_domain_critical'
     assert catalog.component('software.onlyoffice')['preflight']['artifact_key'] == 'onlyoffice'

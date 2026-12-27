@@ -1,0 +1,20 @@
+[Unit]
+Description=Read-only ALT publication lookup
+
+[Service]
+User=endpoint-platform
+Group=endpoint-platform
+WorkingDirectory=/opt/endpoint-platform/current
+EnvironmentFile=/etc/endpoint-platform/endpoint-platform.env
+ExecStart=/opt/endpoint-platform/current/venv/bin/python -IB /opt/alt-publication/publication.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=25
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes

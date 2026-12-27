@@ -1,63 +1,96 @@
+"""Network-free tests of the shipped Endpoint selection, admission and staging."""
+import importlib.util
+import io
+import json
 from pathlib import Path
-import os
-import subprocess
-import sys
+import tarfile
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
-
-ROLE = Path(__file__).resolve().parents[2] / 'deploy/alt-linux/ansible/roles/software_endpoint_agent/tasks/main.yml'
-
-
-def command(name):
-    tasks = yaml.safe_load(ROLE.read_text(encoding='utf-8'))
-    block = next(task['block'] for task in tasks if 'block' in task)
-    task = next(task for task in block if task['name'] == name)
-    return task['ansible.builtin.command']['argv']
+ROOT = Path(__file__).resolve().parents[2]/'deploy/alt-linux'
+ROLE = ROOT/'ansible/roles/software_endpoint_agent'
 
 
-@pytest.mark.parametrize('failed_tool', [None, 'rpm2cpio', 'cpio'])
-def test_fingerprint_checks_each_tool_and_executes_only_exact_payload(tmp_path, monkeypatch, failed_tool):
-    argv = command('Derive hardware fingerprint from the exact RPM payload')
-    staging = tmp_path / 'staging with spaces; no shell'
-    staging.mkdir()
-    calls = []
-    executed = []
+def load(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    def run(args, **kwargs):
-        calls.append(args)
-        assert kwargs['check'] is True
-        if args[0] == failed_tool:
-            raise subprocess.CalledProcessError(1, args)
-        return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(subprocess, 'run', run)
-    monkeypatch.setattr(os, 'execv', lambda path, args: executed.append((path, args)))
-    monkeypatch.setattr(sys, 'argv', ['probe', str(staging)])
-    if failed_tool:
-        with pytest.raises(subprocess.CalledProcessError):
-            exec(compile(argv[2], '<fingerprint>', 'exec'), {})
-        assert not executed
+kit = load(ROLE/'files/published_kit.py')
+server = load(ROOT/'endpoint-publication/publication.py')
+target = load(ROLE/'files/target_state.py')
+ITEM = dict(version='3.3.10', kit='endpoint-alt-pilot-3.3.10-1', manifest_sha256='1'*64,
+            campaign='auto_approved', reason='AUTO_POLICY')
+
+
+def test_only_published_native_kits_ordered_numerically():
+    paths = map(Path, ['endpoint-alt-pilot-3.3.9-1', ITEM['kit'], '.upload-4.0.0', 'latest'])
+    assert server.latest(paths) == (Path(ITEM['kit']), '3.3.10')
+    assert str(server.request(io.BytesIO(b'GET /downloads/alt/latest.json?ip=192.0.2.1 HTTP/1.0\r\n\r\n'))) == '192.0.2.1'
+    post = io.BytesIO(b'POST /downloads/alt/latest.json?ip=192.0.2.1 HTTP/1.0\r\n\r\n')
+    with pytest.raises(ValueError):
+        server.request(post)
+
+
+@pytest.mark.parametrize('reason', ['AUTO_POLICY', 'MANUAL_POLICY', 'NO_MATCHING_CAMPAIGN', 'AMBIGUOUS_CAMPAIGN'])
+def test_publication_requires_exact_campaign_and_pinned_manifest(monkeypatch, reason):
+    monkeypatch.setattr(kit, 'fetch', lambda name: json.dumps(dict(ITEM, reason=reason)))
+    if reason == 'AUTO_POLICY':
+        assert kit.lookup('192.0.2.1') == ITEM
     else:
-        exec(compile(argv[2], '<fingerprint>', 'exec'), {})
-        assert calls[0] == ['rpm2cpio', str(staging / 'endpoint-agent.rpm')]
-        assert calls[1] == ['cpio', '-idm', '--quiet', './usr/lib64/endpoint-agent/release-bundle/*']
-        binary = str(staging / 'fingerprint/usr/lib64/endpoint-agent/release-bundle/pc_agent/pc_agent')
-        assert executed == [(binary, [binary, '--print-hardware-fingerprint'])]
+        with pytest.raises(SystemExit, match=reason.lower()):
+            kit.lookup('192.0.2.1')
+    with pytest.raises(SystemExit, match='publication_changed'):
+        kit.lookup('192.0.2.1', '2'*64)
 
 
-@pytest.mark.parametrize('credential,first_claim,second_claim,expected', [
-    (False, False, False, 1), (True, True, False, 1),
-    (True, False, True, 1), (True, False, False, 0),
-])
-def test_enrollment_wait_requires_credential_and_both_claims_finalized(tmp_path, monkeypatch, credential, first_claim, second_claim, expected):
-    argv = command('Wait for Endpoint enrollment completion and claim finalization')
-    paths = [tmp_path / name for name in ['credential', 'first claim', 'second claim']]
-    for path, present in zip(paths, [credential, first_claim, second_claim]):
-        if present:
-            path.write_text('synthetic', encoding='utf-8')
-    monkeypatch.setattr(sys, 'argv', ['probe', *map(str, paths)])
-    with pytest.raises(SystemExit) as result:
-        exec(compile(argv[2], '<enrollment>', 'exec'), {})
-    assert result.value.code == expected
+@pytest.mark.parametrize('fault', [None, 'extra', 'tampered', 'missing', 'retired'])
+def test_exact_release_binding_and_archive_members(tmp_path, monkeypatch, fault):
+    core, sensor = ['endpoint-agent'+kind+'-3.3.10-alt6.x86_64' for kind in ('', '-user-sensor')]
+    files = {name: b'payload' for name in (core+'.rpm', sensor+'.rpm', kit.PUBLIC_KEY, 'endpoint-agent-setup')}
+    sha = kit.digest(b'payload')
+    monkeypatch.setattr(kit, 'KEY', sha)
+    data = dict(files={name: dict(sha256=sha, size=7) for name in files}, agent_version=ITEM['version'],
+                schema_version='endpoint_alt_native_kit_v3', kit_name=ITEM['kit'], publisher_fingerprint=kit.SIGNER,
+                agent_source_revision='a'*40, frozen_manifest_sha256='b'*64)
+    files['native-kit-manifest.json'] = json.dumps(data).encode()
+    item = dict(ITEM, manifest_sha256=kit.digest(files['native-kit-manifest.json']))
+    row = SimpleNamespace(core_nevra=core, user_sensor_nevra=sensor, core_rpm_sha256=sha, user_sensor_rpm_sha256=sha,
+                          version=item['version'], manifest_sha256=item['manifest_sha256'], source_revision='a'*40,
+                          frozen_manifest_sha256='b'*64, signer_fingerprint=kit.SIGNER,
+                          retired_at=True if fault == 'retired' else None)
+    assert server.matches(row, item, data) == (fault != 'retired')
+    if fault == 'retired':
+        return
+    if fault == 'extra':
+        files['../unsafe'] = b'unsafe'
+    if fault == 'tampered':
+        files['endpoint-agent-setup'] = b'tamper'
+    if fault == 'missing':
+        files.pop(core+'.rpm')
+    path = tmp_path/'kit.tar.gz'
+    with tarfile.open(path, 'w:gz') as archive:
+        for name, payload in files.items():
+            entry = tarfile.TarInfo(ITEM['kit']+'/'+name)
+            entry.size = len(payload)
+            archive.addfile(entry, io.BytesIO(payload))
+    if fault:
+        with pytest.raises(ValueError):
+            kit.unpack(path, tmp_path, item, data)
+    else:
+        assert kit.unpack(path, tmp_path, item, data)['evr'] == '3.3.10-alt6'
+
+
+def test_existing_installation_never_reinitialized(monkeypatch):
+    monkeypatch.setattr(target.subprocess, 'run', lambda *args, **kw: SimpleNamespace(returncode=0))
+    with pytest.raises(ValueError):
+        target.check('clean')
+    tasks = yaml.safe_load((ROLE/'tasks/main.yml').read_text())[1]
+    assert len(tasks['always']) == 2
+    commands = [task['ansible.builtin.command']['argv'] for task in tasks['block'] if 'ansible.builtin.command' in task]
+    assert commands[-1][:2] == ['./endpoint-agent-setup', 'install']
+    assert '--expected' in commands[-2]

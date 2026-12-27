@@ -42,6 +42,12 @@
       when: software_profile == 'workstation-full-v1' or alt_setup_workflow_context is defined
       no_log: true
 
+    - name: Check Endpoint publication and campaign before the first change
+      ansible.builtin.include_role:
+        name: software_endpoint_agent
+        tasks_from: preflight
+      when: software_profile == 'workstation-full-v1'
+
     - name: Run manual preflight
       ansible.builtin.include_role:
         name: manual_preflight
@@ -132,6 +138,11 @@
     - name: Run selected standard software
       ansible.builtin.include_role:
         name: standard_software
+
+    - name: Install published Endpoint Agent through native Setup
+      ansible.builtin.include_role:
+        name: software_endpoint_agent
+      when: software_profile == 'workstation-full-v1'
 
     - name: Install approved government certificate authorities
       ansible.builtin.include_role:

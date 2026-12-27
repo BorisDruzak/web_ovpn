@@ -354,7 +354,7 @@ def test_registry_policy_recipe_is_independent_and_preserves_legacy_profiles(tmp
     assert len(query['source_sha256'])==64
     profiles=yaml.safe_load((project/'group_vars/software_catalog.yml').read_text())['setup_catalog']['profiles']
     profiles=[p for p in profiles if p['id']!='workstation-full-v1']
-    assert hashlib.sha256(json.dumps(profiles,sort_keys=True,separators=(',',':')).encode()).hexdigest()=='6dd71b909ed4b17939b488a4e63340118b822340592d1d7cfc82ae49d761044f'
+    assert hashlib.sha256(json.dumps(profiles,sort_keys=True,separators=(',',':')).encode()).hexdigest()=='0ebbd3a1c1d2c8aed795f9ec9c409df6f1d3491fd218f435116957f30028a2aa'
 
 
 def test_component_policy_observation_requires_preparation_not_application_readiness(tmp_path):

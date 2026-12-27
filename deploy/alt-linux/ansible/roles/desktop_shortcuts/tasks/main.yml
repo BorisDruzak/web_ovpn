@@ -104,25 +104,6 @@
   loop: "{{ desktop_shortcuts_relative_links }}"
   when: desktop_shortcuts_policy_source.source == 'ansible'
 
-- name: Create Nextcloud autostart directory for future domain users
-  ansible.builtin.file:
-    path: "{{ desktop_shortcuts_nextcloud_autostart_dir }}"
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-  when: desktop_shortcuts_policy_source.source == 'ansible'
-
-- name: Add Nextcloud to future domain user autostart
-  ansible.builtin.copy:
-    src: "{{ desktop_shortcuts_applications_dir }}/{{ desktop_shortcuts_nextcloud_entry }}"
-    dest: "{{ desktop_shortcuts_nextcloud_autostart_dir }}/{{ desktop_shortcuts_nextcloud_entry }}"
-    remote_src: true
-    owner: root
-    group: root
-    mode: "0644"
-  when: desktop_shortcuts_policy_source.source == 'ansible'
-
 - name: Resolve domain test user for existing desktop shortcuts
   ansible.builtin.command:
     argv: [getent, -s, sss, passwd, "{{ assigned_domain_user | default(domain_test_user, true) }}"]
@@ -194,7 +175,7 @@
   ansible.builtin.stat:
     path: "{{ desktop_shortcuts_user_fields[5] }}/{{ item }}"
     follow: false
-  loop: "{{ [desktop_shortcuts_user_desktop_name, '.config', '.config/autostart', '.config/autostart/' ~ desktop_shortcuts_nextcloud_entry] + desktop_shortcuts_selected_entries | map('regex_replace', '^', desktop_shortcuts_user_desktop_name ~ '/') | list }}"
+  loop: "{{ [desktop_shortcuts_user_desktop_name] + desktop_shortcuts_selected_entries | map('regex_replace', '^', desktop_shortcuts_user_desktop_name ~ '/') | list }}"
   register: desktop_shortcuts_profile_destinations
   when: desktop_shortcuts_user_home.stat.exists | default(false)
   no_log: true
@@ -232,33 +213,6 @@
     group: "{{ desktop_shortcuts_user_fields[3] | int }}"
     mode: "0755"
   loop: "{{ desktop_shortcuts_selected_entries }}"
-  when:
-    - desktop_shortcuts_policy_source.source == 'ansible'
-    - desktop_shortcuts_user_home is defined
-    - desktop_shortcuts_user_home.stat.exists
-  no_log: true
-
-- name: Create Nextcloud autostart directory for existing domain test user
-  ansible.builtin.file:
-    path: "{{ desktop_shortcuts_user_fields[5] }}/.config/autostart"
-    state: directory
-    owner: "{{ desktop_shortcuts_user_fields[2] | int }}"
-    group: "{{ desktop_shortcuts_user_fields[3] | int }}"
-    mode: "0700"
-  when:
-    - desktop_shortcuts_policy_source.source == 'ansible'
-    - desktop_shortcuts_user_home is defined
-    - desktop_shortcuts_user_home.stat.exists
-  no_log: true
-
-- name: Add Nextcloud to existing domain test user autostart
-  ansible.builtin.copy:
-    src: "{{ desktop_shortcuts_applications_dir }}/{{ desktop_shortcuts_nextcloud_entry }}"
-    dest: "{{ desktop_shortcuts_user_fields[5] }}/.config/autostart/{{ desktop_shortcuts_nextcloud_entry }}"
-    remote_src: true
-    owner: "{{ desktop_shortcuts_user_fields[2] | int }}"
-    group: "{{ desktop_shortcuts_user_fields[3] | int }}"
-    mode: "0644"
   when:
     - desktop_shortcuts_policy_source.source == 'ansible'
     - desktop_shortcuts_user_home is defined

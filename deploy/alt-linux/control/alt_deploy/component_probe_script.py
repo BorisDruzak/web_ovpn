@@ -446,6 +446,17 @@ def inspect_component(root, recipe, user, home, name, call):
         fact['checks']['ready'] = observation['ready']
         fact['checks']['backend_verified'] = True
         fact['checks']['external_policy_clear'] = observation['legacy']['external_policy_clear']
+    elif kind == 'endpoint_agent':
+        pair = [package(name, call) for name in ('endpoint-agent', 'endpoint-agent-user-sensor')]
+        credential = path(root, '/var/lib/endpoint-agent/device-credential')
+        import pwd
+        if not all(pair):
+            return fact
+        account = pwd.getpwnam('endpoint-agent')
+        fact['checks']['ready'] = (all(p and p['architecture'] == 'x86_64' and p['epoch'] == 0 for p in pair)
+            and pair[0]['evr'] == pair[1]['evr'] and active('endpoint-agent.service', call)
+            and safe_file(credential, uid=account.pw_uid, mode=0o600) and credential.stat().st_size > 0
+            and credential.stat().st_gid == account.pw_gid and credential.stat().st_nlink == 1)
     elif kind == 'system_base':
         session = recipe['session']
         fact['checks']['ready'] = (all(package(p, call) is not None for p in recipe['packages'])
@@ -488,11 +499,7 @@ def inspect_component(root, recipe, user, home, name, call):
             defaults = recipe['defaults']
             entries = recipe['entries']
             targets = [path(root, home+'/'+defaults['desktop_shortcuts_user_desktop_name']+'/'+e) for e in entries]
-            autostart = path(root, home+'/.config/autostart/'+defaults['desktop_shortcuts_nextcloud_entry'])
-            original_autostart = path(root, defaults['desktop_shortcuts_applications_dir']+'/'+defaults['desktop_shortcuts_nextcloud_entry'])
-            fact['checks']['ready'] = (all(safe_user_copy(p, uid=uid, mode=0o755) for p in targets)
-                and safe_user_copy(autostart, uid=uid, mode=0o644) and safe_file(original_autostart)
-                and autostart.read_bytes() == original_autostart.read_bytes())
+            fact['checks']['ready'] = all(safe_user_copy(p, uid=uid, mode=0o755) for p in targets)
             for entry in entries:
                 original = path(root, defaults['desktop_shortcuts_applications_dir']+'/'+entry)
                 target = path(root, home+'/'+defaults['desktop_shortcuts_user_desktop_name']+'/'+entry)

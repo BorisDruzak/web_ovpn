@@ -138,13 +138,10 @@ def test_current_desktop_keyboard_drift_is_detected(tmp_path):
     assert desktop_ready(tmp_path, query, home, os.getuid()) is False
 
 
-@pytest.mark.parametrize('launcher_mode,autostart_mode,expected', [
-    (0o755, 0o644, True), (0o700, 0o600, True), (0o750, 0o640, True),
-    (0o775, 0o644, False), (0o755, 0o664, False), (0o4755, 0o644, False),
-    (0o600, 0o644, False), (0o755, 0o400, False),
+@pytest.mark.parametrize('launcher_mode,expected', [
+    (0o755, True), (0o700, True), (0o750, True), (0o775, False), (0o4755, False), (0o600, False),
 ])
-def test_shortcuts_compare_autostart_and_launchers_for_selected_office_profile(
-        tmp_path, launcher_mode, autostart_mode, expected):
+def test_shortcuts_compare_launchers_for_selected_office_profile(tmp_path, launcher_mode, expected):
     query, call, _ = fixture(tmp_path, 'desktop.shortcuts')
     catalog = ComponentCatalog.load(CATALOG)
     query['components'] = desired_queries(CATALOG, catalog, [catalog.component('desktop.shortcuts')], profile_id='office-standard-v1')
@@ -161,10 +158,6 @@ def test_shortcuts_compare_autostart_and_launchers_for_selected_office_profile(
         target = desktop/entry
         target.write_text(payload)
         target.chmod(launcher_mode)
-    autostart = home/'.config/autostart'/defaults['desktop_shortcuts_nextcloud_entry']
-    autostart.parent.mkdir(parents=True)
-    autostart.write_bytes((applications/defaults['desktop_shortcuts_nextcloud_entry']).read_bytes())
-    autostart.chmod(autostart_mode)
     for link in defaults['desktop_shortcuts_relative_links']:
         (desktop/link['name']).symlink_to(link['src'])
     # Match the positive synthetic SSS identity when pytest runs as root.
@@ -174,10 +167,8 @@ def test_shortcuts_compare_autostart_and_launchers_for_selected_office_profile(
     # chown clears setuid on Linux; apply requested metadata after ownership.
     for entry in recipe['entries']:
         (desktop/entry).chmod(launcher_mode)
-    autostart.chmod(autostart_mode)
     assert collect(query, root=tmp_path, call=call)['components']['desktop.shortcuts']['checks']['ready'] is expected
-    autostart.chmod(0o600)
-    autostart.write_text('[Desktop Entry]\nExec=false\n')
+    (desktop/recipe['entries'][0]).write_text('[Desktop Entry]\nExec=false\n')
     assert collect(query, root=tmp_path, call=call)['components']['desktop.shortcuts']['checks']['ready'] is False
     assert not (desktop/'cptools.desktop').exists()
 

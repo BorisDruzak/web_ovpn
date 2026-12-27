@@ -15,7 +15,7 @@ from test_component_catalog import project, SOURCE
 def test_catalog_drives_legacy_order_and_component_role_without_dependencies():
     catalog = ComponentCatalog.load(SOURCE)
     core = catalog_selection(catalog, profile='core-apps')
-    assert core['selected_software_components'] == ['browser', 'onlyoffice', 'nextcloud_desktop', 'directum',
+    assert core['selected_software_components'] == ['browser', 'onlyoffice', 'directum',
                                                   'cryptopro', 'cryptopro_cades', 'gosuslugi_plugin']
     assert catalog_selection(catalog, profile='base')['selected_software_components'] == []
     selected = catalog_selection(catalog, component_id='software.onlyoffice')

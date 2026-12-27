@@ -37,13 +37,5 @@ standard_packages: []
 organization_packages: []
 approved_software_components:
   - browser
-endpoint_enrollment_campaign_id: null
 remote_access_profile: none
 assigned_domain_user: null
-software_catalog:
-  endpoint_agent:
-    artifact_path: /opt/alt-deploy-control/artifacts/endpoint-agent/endpoint-agent-0.1.0-6.x86_64.rpm
-    sha256: c7e3a1476ae831611cfb593f34ac4b7c43ff6c6602a6d7717c2032049cb752ac
-    package_name: endpoint-agent
-    package_evr: 0.1.0-6
-    architecture: x86_64

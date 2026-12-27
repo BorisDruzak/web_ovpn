@@ -56,10 +56,13 @@ def test_critical_phase_runs_components_between_login_baseline_and_verification(
     roles=[task for task in yaml.safe_load(rendered)[1]['block'] if 'ansible.builtin.include_role' in task]
     managed=[task for task in roles if task['name'] in (
         'Prepare direct authenticated VNC policy before upgrade or join',
-        'Install KRFB only for the later genuine user phase')]
-    assert len(managed)==2 and all(t['when']=="software_profile == 'workstation-full-v1'" for t in managed)
+        'Install KRFB only for the later genuine user phase',
+        'Check Endpoint publication and campaign before the first change',
+        'Install published Endpoint Agent through native Setup')]
+    assert len(managed)==4
+    assert all(t['when']=="software_profile == 'workstation-full-v1'" for t in managed)
     assert [t['ansible.builtin.include_role']['name'] for t in roles if t not in managed]==CRITICAL_ROLES
-    assert rendered.count("ansible.builtin.include_role:") == len(CRITICAL_ROLES)+2
+    assert rendered.count("ansible.builtin.include_role:") == len(CRITICAL_ROLES)+4
     assert "loop:" not in rendered
 
 
@@ -73,7 +76,6 @@ def test_standard_software_uses_the_published_catalog_role_map() -> None:
     assert selection['software_component_role_map'] == {
         "browser": "software_browser",
         "onlyoffice": "software_onlyoffice",
-        "nextcloud_desktop": "software_nextcloud_desktop",
         "directum": "software_directum",
         "cryptopro": "software_cryptopro",
         "cryptopro_cades": "software_cryptopro_cades",

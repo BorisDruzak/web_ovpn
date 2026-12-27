@@ -134,17 +134,9 @@ def test_invalid_later_rpm_bytes_identity_fails_before_component_execution(catal
     assert executed == []
 
 
-@pytest.mark.parametrize("field,value", [
-    ("packages", ["other-package"]), ("packages", "nextcloud-client"),
-    ("executable", "/bin/sh"), ("source", "rpm"),
-])
-def test_invalid_last_repository_component_fails_before_component_execution(catalog, field, value):
-    catalog["nextcloud_desktop"][field] = value
-    executed = []
-    with pytest.raises(AssertionError):
-        preflight(catalog)
-        executed.append("browser")
-    assert executed == []
+def test_legacy_nextcloud_is_not_selected(catalog):
+    catalog["nextcloud_desktop"] = {"enabled": True}
+    assert "nextcloud_desktop" not in preflight(catalog)
 
 
 @pytest.mark.parametrize("assigned,resolved,accepted", [

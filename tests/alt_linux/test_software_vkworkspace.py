@@ -47,7 +47,7 @@ def test_vk_manifest_and_legacy_profiles_are_preserved():
     legacy = [p for p in original['setup_catalog']['profiles'] if p['id'] != 'workstation-full-v1']
     assert len(legacy) == 4
     assert hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(',', ':')).encode()).hexdigest() == \
-        '6dd71b909ed4b17939b488a4e63340118b822340592d1d7cfc82ae49d761044f'
+        '0ebbd3a1c1d2c8aed795f9ec9c409df6f1d3491fd218f435116957f30028a2aa'
     assert all('software.vkworkspace' not in p['components'] for p in legacy)
     defaults = yaml.safe_load(SOURCE.joinpath('roles/desktop_shortcuts/defaults/main.yml').read_text())
     assert defaults['desktop_shortcuts_component_entries']['software.vkworkspace'] == 'vkworkspace.desktop'
