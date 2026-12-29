@@ -82,7 +82,11 @@ KINDS = {
 }
 HEALTH = {"success": "ok", "ok": "ok", "partial": "warn", "warn": "warn", "critical": "critical"}
 MAC = re.compile(r"(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+VM_KIND = "Виртуальная машина"
+PLACEMENT = "Размещение"
+VM_PLACEMENT = "Размещение ВМ"
 FUNCTIONAL_CHECKS = {
+    "qwen": ("api_health", "Qwen API · health"),
     "nextcloud": ("nextcloud_status", "Nextcloud status"),
     "onlyoffice": ("https_healthcheck", "HTTPS"),
     "acti": ("https_ready", "HTTPS readiness"),
@@ -128,6 +132,66 @@ def _host_observation(host: dict, now: datetime) -> dict | None:
     if value.get("state") == "offline" and value.get("reason") == "active_negative_no_passive_evidence":
         return _observation("unreachable", "netctl", "Активная проверка", checked_at)
     return None
+
+
+def _external_observations(network: dict, now: datetime) -> dict:
+    """Index active netctl results only for fresh, unambiguous IP/MAC pairs."""
+    hosts = network.get("hosts", [])
+    by_ip, by_mac = defaultdict(set), defaultdict(set)
+    for row in [*hosts, *network.get("arp", [])]:
+        address, mac = row.get("ip"), str(row.get("mac") or "").lower()
+        if address and MAC.fullmatch(mac) and observation_is_fresh(row.get("last_seen_at"), now):
+            by_ip[address].add(mac)
+            by_mac[mac].add(address)
+
+    results = {}
+    counts = Counter(row.get("ip") for row in hosts)
+    for row in hosts:
+        address, mac = row.get("ip"), str(row.get("mac") or "").lower()
+        if (counts[address] != 1 or by_ip[address] != {mac} or by_mac[mac] != {address}
+                or not observation_is_fresh(row.get("last_seen_at"), now)):
+            continue
+        if observation := _host_observation(row, now):
+            results[mac] = (address, observation)
+    return results
+
+
+def _external_mac(node, parent, devices, guests, observed):
+    if node["kind"] == VM_KIND and node.get("pveHost") == parent and node.get("vmid"):
+        return guests.get(str(node["vmid"]))
+    if node["kind"] != "Гипервизор" or parent not in devices:
+        return None
+    asset = devices[parent]
+    matches = [mac.lower() for mac in asset.get("mac_addresses", [])
+               if mac.lower() in observed and observed[mac.lower()][0] == asset.get("management_ip")]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _attach_monitoring(graph, context, network, bindings, now, *, configs):
+    offset = len(graph["nodes"])
+    apply_monitoring(graph, context.get("monitoring_identities"))
+    added = graph["nodes"][offset:]
+    if not added:
+        return
+
+    devices = {d["id"]: d for d in context.get("devices", [])}
+    guests = {key: str(mac).lower() for key, mac in bindings.get("external_guest_macs", {}).items()}
+    owners = Counter(mac.lower() for d in devices.values() for mac in d.get("mac_addresses", []))
+    owners.update(guests.values())
+    owners.update(mac for config in configs.values() for mac in _guest_macs(config))
+    observed = _external_observations(network, now)
+    parents = defaultdict(list)
+    for link in graph["links"]:
+        if link.get("confirmed") and link["kind"] in (PLACEMENT, VM_PLACEMENT):
+            parents[link["b"]].append(link["a"])
+
+    for node in added:
+        placement = parents[node["id"]]
+        if len(placement) != 1:
+            continue
+        mac = _external_mac(node, placement[0], devices, guests, observed)
+        if owners[mac] == 1 and mac in observed:
+            node["reachability"] = observed[mac][1]
 
 
 def _guest_macs(config: dict) -> set[str]:
@@ -1542,7 +1606,7 @@ def _add_guest_switch_uplinks(links, nodes: dict, pve: dict, now: datetime) -> N
     for link in links:
         host, guest = link["a"], link["b"]
         guest_state = guest_states.get((host, nodes[guest].get("vmid")))
-        if (not link["confirmed"] or link["kind"] != "Размещение ВМ"
+        if (not link["confirmed"] or link["kind"] != VM_PLACEMENT
                 or guest_state not in {"running", "stopped", "paused", "prelaunch"}):
             continue
         for report in link.get("portEvidence", []):
@@ -1914,12 +1978,12 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         if intent and route.get("source"):
             item["serviceChecks"] = _route_checks(intent, route["source"], network.get("routes", []), now,
                                                  host_routes=route.get("host_routes"))
-        edge(host, service["id"], "Размещение", "GitHub")
+        edge(host, service["id"], PLACEMENT, "GitHub")
     for service_id, spec in asset_services.items():
         asset = spec["asset"]
         if asset in address_by_asset and service_id not in nodes:
             item = node(service_id, spec["label"], "Сервис", nodes[asset]["site"], "UI_VPN")
-            edge(asset, service_id, "Размещение", "Настройки карты")
+            edge(asset, service_id, PLACEMENT, "Настройки карты")
             if bind_asset_vlan(item, asset, spec):
                 continue
             if "gateway_segment" in spec:
@@ -1945,7 +2009,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         states = {check["state"] for check in checks}
         state = "reachable" if "reachable" in states else "unreachable" if states == {"unreachable"} else "unknown"
         item["reachability"] = _observation(state, "Проверка сервиса", BACKUP_PROBE_METHOD, checks[0]["checkedAt"])
-        edge(asset, item["id"], "Размещение", "Настройки карты")
+        edge(asset, item["id"], PLACEMENT, "Настройки карты")
         nodes[asset].setdefault("serviceChecks", []).extend(pbs_storage_checks.values())
     verified_host_ports = set()
     shared_ports = set()
@@ -1953,7 +2017,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         if link.get("state", {}).get("intent") == "absent":
             continue
         a, b = link["endpoint_a"], link["endpoint_b"]
-        kind = {"virtualized_on": "Размещение ВМ", "management_for": "Управление оборудованием"}.get(
+        kind = {"virtualized_on": VM_PLACEMENT, "management_for": "Управление оборудованием"}.get(
             link.get("relation"), "Сетевое соединение")
         vlan = link.get("vlan")
         tagged_transit = isinstance(vlan, dict) and vlan.get("mode") == "tagged_transit" and link.get("relation") == "connected_to"
@@ -2277,7 +2341,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         if router not in nodes:
             continue
         item = node("wan:" + wan["id"], f"PPPoE · {session}", "Сервис", nodes[router]["site"], "UI_VPN")
-        edge(router, item["id"], "Размещение", "GitHub")
+        edge(router, item["id"], PLACEMENT, "GitHub")
         readings = [(name, sample["checkedAt"], row) for name, sample in network.get("pppoe", {}).items()
                     if source_nodes.get(name) == router
                     and observation_is_fresh(sample.get("checkedAt"), now, max_age=SERVICE_PROBE_MAX_AGE)
@@ -2329,7 +2393,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
             continue
         item = node(f"wan:{wan_id}", f"Шлюз WAN · {wan_id.upper()}", "Сервис", nodes[router]["site"], "UI_VPN")
         item["properties"].update({"Интерфейс MikroTik": interface, "Таблица маршрутизации": table})
-        edge(router, item["id"], "Размещение", "GitHub")
+        edge(router, item["id"], PLACEMENT, "GitHub")
         ports = [port for port in router_ports.get(source_name, []) if port["name"] == interface
                  and source_nodes.get(source_name) == router]
         state, checked_at = _wan_gateway_check(network, source_name, ports[0] if len(ports) == 1 else {},
@@ -2670,7 +2734,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
                 elif observed < memory_warning:
                     check["status"] = "warn"
         functional = FUNCTIONAL_CHECKS.get(role)
-        if functional:
+        if functional and functional[0] not in required_checks:
             required_checks.insert(0, functional[0])
         if role == "acti_backup":
             required_checks.insert(0, "repository_capacity")
@@ -2774,7 +2838,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
             bound_to_config = _matches_mac(bound_mac, config)
             matched = asset in nodes and asset not in overview_guests and bound_to_config
             key = asset if matched else f"pve-guest:{vmid}"
-            kind = "Контейнер" if guest.get("type") == "lxc" else "Виртуальная машина"
+            kind = "Контейнер" if guest.get("type") == "lxc" else VM_KIND
             item = node(key, guest.get("name") or f"ВМ {vmid}", kind, origin="Proxmox")
             if matched:
                 overview_guests.append(key)
@@ -2860,7 +2924,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
                     if (guest_ids[vmid] != 1 or not observation_is_fresh(pve_at, now)
                             or mac_counts[mac] != 1 or mac not in guest_macs.get(str(vmid), set())):
                         continue
-                    edge(key, service_id, "Цель проверки" if role_has_asset else "Размещение", "Proxmox", at=pve_at)
+                    edge(key, service_id, "Цель проверки" if role_has_asset else PLACEMENT, "Proxmox", at=pve_at)
                     if stopped:
                         service["reachability"] = _observation("stopped", "Proxmox", "Состояние ВМ", pve_at)
                     address = bindings.get("guest_probe_ips", {}).get(str(vmid))
@@ -2919,7 +2983,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
                 item["properties"]["Память по Proxmox"] = _gib(guest["mem"])
             if status == "ok" and guest.get("cpu") is not None:
                 item["properties"]["CPU по Proxmox"] = f"{100 * guest['cpu']:.1f}%"
-            edge(host, key, "Размещение ВМ", "Proxmox", details=f"VM {vmid}", at=pve_at)
+            edge(host, key, VM_PLACEMENT, "Proxmox", details=f"VM {vmid}", at=pve_at)
             for name, (bridge, vlan, disabled, mac) in interfaces.items():
                 observed_bridge = pve.get("bridges", {}).get(host, {}).get(bridge, {})
                 uplinks = [value for value in re.split(r"[\s,]+", observed_bridge.get("bridge_ports") or "")
@@ -2972,7 +3036,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
                     virtual["ipv4Observations"] = list(ipv4_observations.values())[:8]
                 if arp_diagnostic and arp_diagnostic["address"] not in ipv4_observations:
                     virtual["arpDiagnostic"] = arp_diagnostic
-                edge(host, key, "Размещение ВМ", "Proxmox", details=f"VM {vmid}", at=pve_at,
+                edge(host, key, VM_PLACEMENT, "Proxmox", details=f"VM {vmid}", at=pve_at,
                      ports=(bridge, name), vlan=vlan, virtual=virtual)
         locations = Counter((host, uplink) for (host, _, _), ports in uplink_evidence.items() for uplink in ports)
         for (host, switch, port), uplinks in uplink_evidence.items():
@@ -2982,7 +3046,7 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
                     edge(switch, host, "Сетевое соединение", "netctl FDB + Proxmox",
                          ports=(port, uplink), at=checked_at.isoformat())
         for key, value in list(edges.items()):
-            if value["kind"] == "Размещение ВМ" and value["source"] == "GitHub":
+            if value["kind"] == VM_PLACEMENT and value["source"] == "GitHub":
                 value["confirmed"] = False
 
     virtual_assets = {link["endpoint_a"]["device"] for link in context.get("links", [])
@@ -3911,7 +3975,7 @@ def _retain_proxmox_inventory(graph: dict, previous: dict) -> None:
         if old.get("origin") == "Настройки карты":
             continue
         kind, node_id = old["kind"], old["id"]
-        guest = kind in ("Виртуальная машина", "Контейнер") and old.get("guest") is True and type(old.get("vmid")) is int
+        guest = kind in (VM_KIND, "Контейнер") and old.get("guest") is True and type(old.get("vmid")) is int
         if not guest and kind not in ("Гипервизор", CLUSTER_KIND):
             continue
         identity = {key: old[key] for key in keys}
@@ -3935,7 +3999,7 @@ def _retain_proxmox_inventory(graph: dict, previous: dict) -> None:
         a, b, kind = (edge.get(key) for key in ("a", "b", "kind"))
         if not isinstance(a, str) or not isinstance(b, str) or a not in retained or b not in retained:
             continue
-        if kind in ("Размещение ВМ", "Узел кластера") and (a, b, kind) not in existing:
+        if kind in (VM_PLACEMENT, "Узел кластера") and (a, b, kind) not in existing:
             graph["links"].append({"a": a, "b": b, "kind": kind, "source": "Последний снимок Proxmox", "confirmed": False})
             existing.add((a, b, kind))
 
@@ -4167,7 +4231,7 @@ def main() -> int:
             _retain_proxmox_inventory(graph, previous)
         else:
             _add_guest_io_rates(graph, previous)
-        apply_monitoring(graph, context.get("monitoring_identities"))
+        _attach_monitoring(graph, context, network, bindings, datetime.now(timezone.utc), configs=pve.get("configs", {}))
         publish_snapshot(args.output, graph)
         print(f"infrastructure collection: published snapshot in {monotonic() - started:.2f}s", file=sys.stderr, flush=True)
     except Exception as exc:
