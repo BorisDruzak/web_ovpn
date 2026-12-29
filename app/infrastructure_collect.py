@@ -24,6 +24,7 @@ from urllib.error import URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from app.infrastructure_identity import active_rows, confirm_gateways, confirm_management, confirm_transit
 from app.infrastructure_monitoring import apply_monitoring, observed_router
 from netctl.config import DEFAULT_DB_URL, load_secrets
 from netctl.context import load_context_bytes, load_schema, validate_context
@@ -759,11 +760,32 @@ def _collect_local_guest_ipv4(bindings: dict) -> dict:
     return result
 
 
+def _refresh_active_identities(context, network, bindings):
+    devices = {d["id"]: d for d in context.get("devices", [])}
+    network["asset_mac_checks"] = _collect_asset_mac_probes(
+        context, network["sources"], bindings.get("asset_mac_probes", {}),
+    )
+    rows = list(active_rows(devices, bindings, network, _router_layer2_observation))
+    macs = {row["mac"] for row in rows}
+    for key in bindings.get("pve_identity", {}):
+        if key in bindings.get("routed_arp", {}):
+            macs.add(bindings["routed_arp"][key]["mac"].lower())
+    for key in bindings.get("controller_identity", {}):
+        macs.update(m.lower() for m in devices.get(key, {}).get("mac_addresses", []))
+    if not macs:
+        return
+    with read_context_snapshot(DEFAULT_DB_URL) as connection:
+        fresh = query_observed_mac_ports(connection, macs, learned_only=True)
+    network.setdefault("arp", []).extend(rows)
+    network["asset_fdb"] = [row for row in network.get("asset_fdb", [])
+                            if row["mac"].lower() not in macs] + fresh
+
+
 def _collect_local_asset_arp(context: dict, bindings: dict) -> list[dict]:
     configured = bindings.get("asset_local_arp")
     if not isinstance(configured, dict) or not configured:
         return []
-    switch_paths = bindings.get("asset_fdb_paths", {})
+    switch_paths = set(bindings.get("asset_fdb_paths", {})) | set(bindings.get("switch_management_interfaces", {}))
     targets = []
     for device in context["devices"]:
         asset, address = device["id"], device.get("management_ip")
@@ -2469,6 +2491,8 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         if evidence:
             port, observed = evidence
             item["probeTargetIP"] = spec["peer"]
+            confirm_transit(nodes[asset], spec, port, arp_mappings[spec["peer"]][0],
+                            network.get("sources", []), _router_layer2_observation)
             edge(router, asset, "Транзитный сегмент", "MikroTik · ARP",
                  details=f"{segment['local_address']} ↔ {spec['peer']}", ports=(port, ""), at=observed,
                  management_address=spec["peer"])
@@ -4141,6 +4165,7 @@ def main() -> int:
             network = {}
         else:
             start_stage("switch and router observations")
+            _refresh_active_identities(context, network, bindings)
             _refresh_conflicting_asset_arp(context, network, bindings, datetime.now(timezone.utc))
             asyncio.run(_check_declared_switch_ports(
                 context, network, pve, datetime.now(timezone.utc), lacp_links=lacp_links,
@@ -4175,9 +4200,6 @@ def main() -> int:
             network.setdefault("guest_fdb", []).extend(asyncio.run(
                 _collect_guest_attachment_fdb(pve, network, bindings, datetime.now(timezone.utc))
             ))
-            network["asset_mac_checks"] = _collect_asset_mac_probes(
-                context, network["sources"], bindings.get("asset_mac_probes", {}),
-            )
         start_stage("build graph")
         network["router_link_modes"] = _collect_router_link_modes(network, bindings.get("router_link_modes"))
         network["guest_local_ipv4"] = _collect_local_guest_ipv4(bindings)
@@ -4194,6 +4216,7 @@ def main() -> int:
         graph = build_graph(context, network, server, pve, bindings, now,
                             local_vlan_probes=local_vlan_probes, wireguard_probes=wireguard_probes)
         _attach_wan_internet(graph, context, network, bindings)
+        confirm_management(graph, context, network, bindings, now, pve)
         if server.get("collected_at"):
             graph["serverObserverAt"] = server["collected_at"]
         probes = {**bindings.get("service_probes", {}),
@@ -4217,6 +4240,7 @@ def main() -> int:
             collect_endpoint_dns(graph, endpoint_dns, datetime.now(timezone.utc))
         if isinstance(endpoint_http := bindings.get("endpoint_http"), dict) and endpoint_http:
             collect_endpoint_http(graph, endpoint_http, datetime.now(timezone.utc))
+        confirm_gateways(graph, context, bindings, datetime.now(timezone.utc))
         collect_hypervisor_memory(graph, datetime.now(timezone.utc))
         start_stage("publish snapshot")
         graph["snapshotAt"] = datetime.now(timezone.utc).isoformat()

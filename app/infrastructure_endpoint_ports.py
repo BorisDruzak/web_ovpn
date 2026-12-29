@@ -134,6 +134,20 @@ def collect_endpoint_dns(graph: dict, bindings: dict, now: datetime) -> None:
         _link_probe_source(graph, station_id, service_id)
 
 
+def _confirm_station_echo(node, adapter, observed, now):
+    address = adapter.get("address")
+    if not address or address != node.get("probeTargetIP"):
+        return
+    for check in node.get("serviceChecks", []):
+        if (check.get("reason") == "icmp_identity_unconfirmed" and check.get("target") == address
+                and check.get("state") == "reachable" and check.get("localRoute", {}).get("state") == "reachable"
+                and observation_is_fresh(check.get("checkedAt"), now, max_age=timedelta(minutes=3))):
+            check.pop("reason")
+            check["identityCheckedAt"] = observed.isoformat()
+            node["reachability"] = {"state": "reachable", "source": "UI_VPN", "method": "ICMP · SNMP + Windows",
+                                    "checkedAt": min(observed, datetime.fromisoformat(check["checkedAt"])).isoformat()}
+
+
 def confirm_endpoint_ports(graph: dict, bindings: dict, now: datetime) -> None:
     profiles = load_probe_profiles(routes_only=True).routes
     nodes = {node["id"]: node for node in graph["nodes"]}
@@ -179,6 +193,7 @@ def confirm_endpoint_ports(graph: dict, bindings: dict, now: datetime) -> None:
         if len(matches) == 1:
             (edge, reading), = matches
             edge["portEvidence"].append(reading)
+            _confirm_station_echo(node, adapter, datetime.fromisoformat(reading["at"]), now)
             node.setdefault("ports", []).append({
                 "name": adapter["name"], "state": "up", "source": WINDOWS_ADAPTER_SOURCE,
                 "checkedAt": adapter["checkedAt"], "speedBps": adapter.get("speedBps"),
