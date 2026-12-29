@@ -1,0 +1,15 @@
+[Unit]
+Description=Send bounded worker status to the infrastructure collector
+After=network-online.target ao-os-health.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/ui-worker-health/infrastructure_workers.py send
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=25s

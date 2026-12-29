@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh worker status after each queue health cycle
+
+[Timer]
+OnBootSec=50s
+OnUnitInactiveSec=45s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

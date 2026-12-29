@@ -26,6 +26,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 from app.infrastructure_identity import active_rows, confirm_gateways, confirm_management, confirm_transit
 from app.infrastructure_monitoring import apply_monitoring, observed_router
+from app.infrastructure_observations import apply_service_observations
 from netctl.config import DEFAULT_DB_URL, load_secrets
 from netctl.context import load_context_bytes, load_schema, validate_context
 from netctl.db import list_sources, read_context_snapshot
@@ -666,6 +667,24 @@ def _router_layer2_observation(sources: list[dict], name: str, interface: str, m
     except (OSError, RuntimeError, ValueError):
         pass
     return None
+
+
+def _transit_echo(item, sources, spec, segment, port):
+    routers = [r for r in sources if r["name"] == spec["source"] and r.get("enabled")
+               and r.get("driver") == "mikrotik_api"]
+    if len(routers) != 1:
+        return
+    try:
+        subnet = ipaddress.IPv4Network(segment["cidr"])
+        local = ipaddress.IPv4Address(segment["local_address"])
+        driver = legacy_driver_for(routers[0], load_secrets())
+        reply = driver.ping_transit_peer(spec["peer"], port, f"{local}/{subnet.prefixlen}")
+    except (OSError, RuntimeError, ValueError):
+        return
+    if reply is True:
+        item["transitEcho"] = {**_observation("reachable", "UI_VPN", "ICMP с " + spec["source"],
+                                             datetime.now(timezone.utc).isoformat()),
+                               "target": spec["peer"], "via": str(local)}
 
 
 def _refresh_lacp_peer_arp(context: dict, network: dict, now: datetime) -> None:
@@ -2491,8 +2510,9 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         if evidence:
             port, observed = evidence
             item["probeTargetIP"] = spec["peer"]
-            confirm_transit(nodes[asset], spec, port, arp_mappings[spec["peer"]][0],
-                            network.get("sources", []), _router_layer2_observation)
+            sources = network.get("sources", [])
+            if confirm_transit(nodes[asset], spec, port, arp_mappings[spec["peer"]][0], sources, _router_layer2_observation):
+                _transit_echo(item, sources, spec, segment, port)
             edge(router, asset, "Транзитный сегмент", "MikroTik · ARP",
                  details=f"{segment['local_address']} ↔ {spec['peer']}", ports=(port, ""), at=observed,
                  management_address=spec["peer"])
@@ -4249,13 +4269,14 @@ def main() -> int:
         if collection_issues:
             graph["collectionIssues"] = collection_issues
         previous = _previous_snapshot(args.output, graph["contextSha256"])
-        _add_service_probe_transitions(graph, previous)
         _add_lldp_port_deltas(graph, previous)
         if "proxmox" in collection_issues:
             _retain_proxmox_inventory(graph, previous)
         else:
             _add_guest_io_rates(graph, previous)
         _attach_monitoring(graph, context, network, bindings, datetime.now(timezone.utc), configs=pve.get("configs", {}))
+        apply_service_observations(graph, context, datetime.fromisoformat(graph["snapshotAt"]))
+        _add_service_probe_transitions(graph, previous)
         publish_snapshot(args.output, graph)
         print(f"infrastructure collection: published snapshot in {monotonic() - started:.2f}s", file=sys.stderr, flush=True)
     except Exception as exc:

@@ -584,6 +584,17 @@ class MikroTikApiDriver(NetworkDriver):
         if (not target.is_global or target.is_multicast or target in local.network
                 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}", interface)):
             raise ValueError("WAN ping requires an external public IPv4 address and an interface name")
+        return self._ping_from_interface(target, interface, local)
+
+    def ping_transit_peer(self, address: str, interface: str, local_address: str) -> bool | None:
+        target = ipaddress.IPv4Address(address)
+        local = ipaddress.IPv4Interface(local_address)
+        if (local.network.prefixlen != 30 or {target, local.ip} != set(local.network.hosts())
+                or not re.fullmatch(r"\w[\w.-]{0,31}", interface, flags=re.ASCII)):
+            raise ValueError("expected both hosts on a transit /30 and a valid interface")
+        return self._ping_from_interface(target, interface, local)
+
+    def _ping_from_interface(self, target, interface, local) -> bool | None:
         client = self._client()
         client.timeout = 3
         with client as api:

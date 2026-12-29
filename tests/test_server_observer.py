@@ -374,6 +374,33 @@ def test_windows_service_probes_require_running_status():
     )
 
 
+def test_directum_loopback_checks_are_opt_in_and_isolated():
+    config = runtime_config()
+    configured = next(t for t in config["targets"] if t["role"] == "directum")
+    config["targets"] = [configured]
+    configured["loopback_protocols"] = True
+    now = parse_utc("2026-07-18T20:00:00Z")
+    with pytest.raises(ValueError, match="loopback_protocols"):
+        collect(config, runner=healthy_runner, now=now)
+    configured["listener_ports"] = {"mongo": 27017, "rabbitmq": 5672, "redis": 6379}
+
+    def runner(command, **kwargs):
+        script = decode_windows_probe(command[-1])
+        if "127.0.0.1" not in script:
+            return healthy_runner(command, **kwargs)
+        assert len(command[-1]) < 8000
+        assert "GetStream" in script
+        assert "27017" in script
+        result = {"mongo": "ok", "redis": "refused", "rabbitmq": "unexpected"}
+        return subprocess.CompletedProcess(command, 0, json.dumps(result))
+
+    snapshot = collect(config, runner=runner, now=now)
+    checks = {r["name"]: r for r in target(snapshot, "directum")["checks"]}
+    assert checks["mongo_protocol_27017"]["observed"] == 27017
+    assert checks["redis_protocol_6379"]["status"] == "critical"
+    assert checks["rabbitmq_protocol_5672"]["status"] == "error"
+
+
 def test_directum_listener_checks_report_the_configured_port_and_preserve_other_checks():
     config = runtime_config()
     configured = next(t for t in config["targets"] if t["role"] == "directum")

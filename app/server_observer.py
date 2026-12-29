@@ -186,6 +186,74 @@ _DIRECTUM_BODY = (
 )
 
 
+def _directum_protocol_command(ports):
+    # Read a bounded protocol reply only on loopback. Never send credentials.
+    body = r"""
+    $ErrorActionPreference='Stop'
+    $result=@{}
+    foreach($name in $ports.Keys){
+        $result[$name]='unknown'
+        $client=New-Object Net.Sockets.TcpClient
+        try{
+            if(!$client.ConnectAsync('127.0.0.1',$ports[$name]).Wait(1200)){continue}
+            $s=$client.GetStream()
+            $s.ReadTimeout=1200
+            $s.WriteTimeout=1200
+            $reader=New-Object IO.BinaryReader($s)
+            $msg=switch($name){
+                redis{42,49,13,10,36,52,13,10,80,73,78,71,13,10}
+                rabbitmq{65,77,81,80,0,0,9,1}
+                mongo{51,0,0,0,1,0,0,0,0,0,0,0,221,7,0,0,0,0,0,0,0,30,0,0,0,16,112,105,110,103,0,1,0,0,0,2,36,100,98,0,6,0,0,0,97,100,109,105,110,0,0}
+            }
+            $s.Write([byte[]]$msg,0,$msg.Length)
+            $ok=switch($name){
+                redis{[BitConverter]::ToString($reader.ReadBytes(7)) -eq '2B-50-4F-4E-47-0D-0A'}
+                rabbitmq{
+                    $prefix=[BitConverter]::ToString($reader.ReadBytes(3))
+                    $n=[Net.IPAddress]::NetworkToHostOrder($reader.ReadInt32())
+                    if($prefix -ne '01-00-00' -or $n -lt 18 -or $n -gt 16384){throw 'frame'}
+                    $data=$reader.ReadBytes($n+1)
+                    $data.Length -eq ($n+1) -and [BitConverter]::ToString($data,0,6) -eq '00-0A-00-0A-00-09' -and $data[$n] -eq 206
+                }
+                mongo{
+                    $length=$reader.ReadInt32()
+                    $null=$reader.ReadInt32()
+                    $length -eq 38 -and $reader.ReadInt32() -eq 1 -and $reader.ReadInt32() -eq 2013 -and [BitConverter]::ToString($reader.ReadBytes(22)) -eq '00-00-00-00-00-11-00-00-00-01-6F-6B-00-00-00-00-00-00-00-F0-3F-00'
+                }
+            }
+            if($ok -eq $true){$result[$name]='ok'}
+        }catch{
+            if($_.Exception.GetBaseException().SocketErrorCode -eq 'ConnectionRefused'){$result[$name]='refused'}
+        }finally{$client.Dispose()}
+    }
+    $result|ConvertTo-Json -Compress
+    """
+    spec = ";".join(f"{key}={int(ports[key])}" for key in _DIRECTUM_LISTENER_PROCESSES if key in ports)
+    return _powershell_probe("$ports=@{" + spec + "}\n" + body, "directum")
+
+
+def _local_protocol_checks(command, ports, source, runner):
+    try:
+        completed = runner(
+            [*command[:-1], _directum_protocol_command(ports)], capture_output=True,
+            text=True, shell=False, timeout=SSH_TIMEOUT_SECONDS, errors="replace", check=True,
+        )
+        answers = _parse_probe_payload(completed.stdout, strict=True)
+    except (OSError, subprocess.SubprocessError, _ProbeFailure):
+        answers = {}
+    results = []
+    for name, port in ports.items():
+        check = {"name": f"{name}_protocol_{port}", "source": source}
+        if answers.get(name) == "ok":
+            check.update(status="ok", observed=port, expected=port)
+        elif answers.get(name) == "refused":
+            check.update(status="critical", observed="unavailable", expected=port)
+        else:
+            check.update(status="error", error="unexpected_response")
+        results.append(check)
+    return results
+
+
 def _directum_probe(ports: dict[str, int], postgresql: dict | None = None) -> str:
     listeners = ""
     if ports:
@@ -367,10 +435,12 @@ def _validate_runtime_config(config: dict[str, Any]) -> None:
 
 def _validate_runtime_target(value: Any) -> None:
     target = _require_mapping(value, "target")
-    if set(target) - {"listener_ports", "https_host", "postgresql_endpoint"} != {"role", "host", "user", "checks"}:
+    if set(target) - {"loopback_protocols", "listener_ports", "https_host", "postgresql_endpoint"} != {"role", "host", "user", "checks"}:
         raise ValueError("target fields must be role, host, user, checks, and supported optional fields")
     if target["role"] not in ALLOWED_ROLES:
         raise ValueError("target role is not allowed")
+    if "loopback_protocols" in target and (target["loopback_protocols"] is not True or not target.get("listener_ports")):
+        raise ValueError("loopback_protocols requires configured Directum listeners")
     if "listener_ports" in target:
         ports = _require_mapping(target["listener_ports"], "listener_ports")
         if (target["role"] != "directum" or not ports.keys() <= _DIRECTUM_LISTENER_PROCESSES.keys()
@@ -494,6 +564,8 @@ def collect(
             checks = _failure_checks(role, source, "transport")
         except Exception:
             checks = _failure_checks(role, source, "transport")
+        if configured_target.get("loopback_protocols"):
+            checks.extend(_local_protocol_checks(command, configured_target["listener_ports"], source, runner))
         if role == "acti":
             address = configured_target["host"]
             https_host = configured_target.get("https_host")

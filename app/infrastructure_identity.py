@@ -168,11 +168,13 @@ def confirm_transit(node, spec, port, mac, sources, probe):
     """Report only the interface that answered, never the management services."""
     if (spec.get("peer_port") != port or not MAC.fullmatch(mac)
             or str(spec.get("peer_mac", "")).lower() != mac):
-        return
+        return False
     reading = probe(sources, spec["source"], port, mac, address=spec["peer"])
     if reading and reading.get("state") == "reachable":
         node.setdefault("reachability", {**reading, "method": "ARP · " + spec["peer"]})
         node["properties"]["Ответ на ARP"] = f'{spec["peer"]} через {port}'
+        return True
+    return False
 
 
 def _confirmed_echo(node, address, now):
