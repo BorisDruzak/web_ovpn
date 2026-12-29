@@ -1,5 +1,13 @@
 # Карта инфраструктуры
 
+### Идентификация мониторинга
+
+С 29.12.2026 сборщик применяет раздел `monitoring_identities` из [основного справочника](https://github.com/BorisDruzak/network_configuration/blob/main/config/network-context.yaml). В `nodes` и `links` задаются дополнительные службы и размещение. В `objects` задаются ожидаемые ID, имена, типы, VMID, псевдонимы, hostid Zabbix и признак независимого закрытия. В `rules` используется пара hostid и triggerid, в `events` — код и исходное имя. Для старых уведомлений предусмотрены `sources`, `titles` и `interfaces`. При замене оборудования проверьте имя и MAC в Network Observer, затем измените основной справочник. Адрес из DHCP не используется для назначения проверок. Порт, на котором изучен MAC, сам по себе не подтверждает прямую связь.
+
+Проверяйте `monitoringAudit` в снимке на сервере командой `cd /opt/openvpn-web && sudo .venv/bin/python -B -m app.infrastructure_monitoring`. Для сверки со списком Zabbix добавьте `--fleet` и передайте на stdin JSON-массив записей с полем `id`. Достаточно номеров узлов. Отчёт возвращает число соответствий, отсутствующие и повторные номера, конфликты и время. При расхождениях код выхода ненулевой. Конфликтующие привязки исключаются. Экспорт для оркестратора использует данные того же снимка. При откате восстановите версию сборщика, контекст, ревизию systemd, привязки служб и совместимые версию экспорта и потребителя.
+
+На YADRO действующий путь проходит от оборудования к гипервизору Proxmox, затем к отдельной ВМ 4010 и сервису Qwen. Проверки Redfish остаются у BMC. Исторический профиль Astra ниже применялся до смены загрузки.
+
 После переноса шлюза сверяйте [рабочую схему](https://github.com/BorisDruzak/network_configuration/blob/main/evidence/manual/2026-12-23-gateway.md) и Git-ревизию снимка. Карта получает полную сетевую модель, а для Network Observer формируется отдельное представление диапазонов опроса. Для ВМ указывайте и узел размещения. Проверка маршрута с MikroTik охватывает участок до OPNsense. Следующий участок смотрите через `opnsense_routes`. Запрет доступа к управлению координатором не подтверждает сбой прикладного трафика.
 
 Раздел «Сеть и диагностика → Инфраструктура» читает готовый снимок. Веб, API `GET /api/v1/network/infrastructure` и инструмент MCP `openvpn_network_infrastructure` используют один формат. Для браузера действуют обычные права просмотра сети. Для API и MCP нужен токен с `network:read`.
@@ -698,9 +706,9 @@
 
 В `router_management_services` можно указать ID служб, которым разрешено использовать ту же сверку адреса RouterOS. Службы должны быть привязаны к этому маршрутизатору через `asset_services` с `require_network_identity: true`. Для WinBox проверка `tcp_connect` на TCP/8291 подтверждает доступность порта из UI_VPN. Функциональность приложения и вход требуют отдельной проверки.
 
-Карточка `yadro-os-ssh` проверяет TCP/22 на адресе Astra Linux `192.168.100.120` после той же сверки ARP и FDB SNR, что и `yadro-findface-web`. При отсутствии подтверждения адреса сборщик пропускает запрос. Веб-интерфейс FindFace и Redfish на отдельном адресе BMC имеют собственные проверки. [Инвентарь YADRO VEGMAN](https://github.com/BorisDruzak/network_configuration/blob/main/docs/devices/yadro-vegman-r220-g2-videoanalytics.md)
+**Исторический профиль загрузки Astra. Эти проверки исключены из активных привязок.** Карточка `yadro-os-ssh` проверяла TCP/22 на адресе Astra Linux `192.168.100.120` после той же сверки ARP и FDB SNR, что и `yadro-findface-web`. При отсутствии подтверждения адреса сборщик пропускает запрос. Веб-интерфейс FindFace и Redfish на отдельном адресе BMC имеют собственные проверки. [Инвентарь YADRO VEGMAN](https://github.com/BorisDruzak/network_configuration/blob/main/docs/devices/yadro-vegman-r220-g2-videoanalytics.md)
 
-На YADRO используйте три отдельные карточки в `asset_services` с `asset: yadro-vegman-r220-g2-videoanalytics` и `require_network_identity: true`. Все проверки ниже используют адрес `192.168.100.120` после сверки ARP и FDB.
+Для прежнего профиля YADRO использовались три отдельные карточки в `asset_services` с `asset: yadro-vegman-r220-g2-videoanalytics` и `require_network_identity: true`. Все проверки ниже используют адрес `192.168.100.120` после сверки ARP и FDB.
 
 | Карточка | Проверки в `service_probes` |
 | --- | --- |

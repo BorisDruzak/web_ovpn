@@ -24,6 +24,7 @@ from urllib.error import URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from app.infrastructure_monitoring import apply_monitoring, observed_router
 from netctl.config import DEFAULT_DB_URL, load_secrets
 from netctl.context import load_context_bytes, load_schema, validate_context
 from netctl.db import list_sources, read_context_snapshot
@@ -1851,6 +1852,8 @@ def build_graph(context: dict, network: dict, server: dict, pve: dict, bindings:
         observed_addresses[key] = device.get("observed_ipv4_addresses", [])
         declared_macs[key] = {mac.lower() for mac in device.get("mac_addresses", []) if MAC.fullmatch(mac)}
         host = host_ips.get(address, {})
+        if device["kind"] == "router" and not address:
+            host = observed_router(device["name"], declared_macs[key], host_macs, fresh_macs_by_ip)
         mac = str(host.get("mac") or "").lower()
         bound_switch = device["kind"] == "switch" and key in asset_ip_checks and declared_macs[key]
         bound_router = device["kind"] == "router" and address and declared_macs[key]
@@ -3905,6 +3908,8 @@ def _retain_proxmox_inventory(graph: dict, previous: dict) -> None:
         keys = ("id", "kind", "name")
         if not isinstance(old, dict) or not all(isinstance(old.get(key), str) and old[key] for key in keys):
             continue
+        if old.get("origin") == "Настройки карты":
+            continue
         kind, node_id = old["kind"], old["id"]
         guest = kind in ("Виртуальная машина", "Контейнер") and old.get("guest") is True and type(old.get("vmid")) is int
         if not guest and kind not in ("Гипервизор", CLUSTER_KIND):
@@ -4162,6 +4167,7 @@ def main() -> int:
             _retain_proxmox_inventory(graph, previous)
         else:
             _add_guest_io_rates(graph, previous)
+        apply_monitoring(graph, context.get("monitoring_identities"))
         publish_snapshot(args.output, graph)
         print(f"infrastructure collection: published snapshot in {monotonic() - started:.2f}s", file=sys.stderr, flush=True)
     except Exception as exc:
