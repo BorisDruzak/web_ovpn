@@ -1414,6 +1414,71 @@ def test_http_probe_matches_json_health_fields_without_fixing_the_version():
     assert results == ["reachable", "unknown", "unreachable", "unknown", "unknown", "unreachable"]
 
 
+@pytest.mark.parametrize(("status", "content_range", "payload", "outcome"), [
+    (206, "bytes 0-0/123456", b"x", "reachable"),
+    (206, "bytes 1-1/123456", b"x", "unreachable"),
+    (206, "", b"x", "unreachable"),
+    (206, "bytes 0-0/0", b"x", "unreachable"),
+    (206, "bytes 0-0/123456", b"xx", "unreachable"),
+    (206, "bytes 0-0/123456", b"", "unreachable"),
+    pytest.param(200, "", b"x" * 70000, "reachable", id="range-ignored"),
+    (200, "", b"", "unreachable"),
+])
+def test_asset_range_and_complete_fallback(monkeypatch, status, content_range, payload, outcome):
+    import io
+    from app import infrastructure_service_probes as probes
+
+    requests = []
+    body = io.BytesIO(payload)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, headers):
+            requests.append((method, path, headers.get("Range")))
+
+        def getresponse(self):
+            from types import SimpleNamespace
+            if len(requests) == 1:
+                return SimpleNamespace(status=200, getheader=lambda *_: "text/html",
+                                       read=lambda _: b'<script src="app_test.js"></script>')
+            headers = {"Content-Type": "application/javascript", "Content-Range": content_range}
+            return SimpleNamespace(status=status, getheader=headers.get, read=body.read,
+                                   read1=body.read1, length=None)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(probes.http.client, "HTTPConnection", Connection)
+    spec = {"type": "http", "ip": "192.0.2.1", "port": 80, "path": "/Client/",
+            "script_src_prefix": "app_"}
+    result = probes._http_probe(spec)
+    assert requests == [("GET", "/Client/", None), ("GET", "/Client/app_test.js", "bytes=0-0")]
+    assert result["state"] == outcome
+    assert result["httpStatus"] == status
+    if outcome == "reachable":
+        assert body.tell() == len(payload)
+
+
+def test_asset_fallback_limits_and_incomplete_body(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from app import infrastructure_service_probes as probes
+
+    monkeypatch.setattr(probes, "ASSET_FALLBACK_LIMIT", 4)
+    for data, left, expected in ((b"1234", 0, None), (b"123", 1, "http_payload_mismatch"),
+                                 (b"12345", 0, "http_body_limit")):
+        response = SimpleNamespace(status=200, read1=io.BytesIO(data).read1, length=left)
+        assert probes._asset_body_error(response) == expected
+
+    times = iter((0, 0, probes.TIMEOUT + 1))
+    monkeypatch.setattr(probes, "monotonic", lambda: next(times))
+    slow = SimpleNamespace(status=200, read1=lambda _: b"x")
+    with pytest.raises(TimeoutError):
+        probes._asset_body_error(slow)
+
+
 def test_http_script_probe_follows_only_the_unique_relative_build_asset(monkeypatch):
     from app.infrastructure_service_probes import _http_probe
 
@@ -1426,6 +1491,12 @@ def test_http_script_probe_follows_only_the_unique_relative_build_asset(monkeypa
         def __init__(self, path):
             self.page = path in ("/", "/Client/")
             self.status = 200 if self.page else asset_status
+            self.length = None
+            self.remaining = b"(() => {})();"
+
+        def read1(self, limit):
+            chunk, self.remaining = self.remaining[:limit], self.remaining[limit:]
+            return chunk
 
         def getheader(self, name, default):
             if name == "Content-Type":
@@ -1441,6 +1512,7 @@ def test_http_script_probe_follows_only_the_unique_relative_build_asset(monkeypa
 
         def request(self, method, path, headers):
             assert method == "GET" and headers["Host"] == "directum.example.test"
+            assert headers.get("Range") == (None if path in ("/", "/Client/") else "bytes=0-0")
             self.path = path
             requests.append(path)
 

@@ -36,6 +36,7 @@ from ldap3.core.exceptions import LDAPException
 
 TIMEOUT = 3
 HTTP_BODY_LIMIT = 32 * 1024
+ASSET_FALLBACK_LIMIT = 8 * 1024 * 1024
 SIP_OPTIONS_WAIT = (0.5, 1.0, 1.5)
 IPMI_PORT = 623
 RMCP_ASF_HEADER = bytes.fromhex("0600ff06000011be")
@@ -177,6 +178,28 @@ def _is_digest_challenge(value: str) -> bool:
     return all(seen.get(name, "").startswith('"') and len(seen[name]) > 2 for name in ("realm", "nonce"))
 
 
+def _asset_body_error(response: http.client.HTTPResponse) -> str | None:
+    """Consume the requested byte, or drain a bounded full response if Range was ignored."""
+    if response.status == 206:
+        interval = response.getheader("Content-Range", "")
+        if (not re.fullmatch(r"bytes 0-0/(?:[1-9]\d*|\*)", interval, re.I | re.ASCII)
+                or len(response.read(2)) != 1 or response.length):
+            return "http_payload_mismatch"
+        return None
+
+    deadline = monotonic() + TIMEOUT
+    size = 0
+    while True:
+        if monotonic() >= deadline:
+            raise TimeoutError
+        chunk = response.read1(min(HTTP_BODY_LIMIT, ASSET_FALLBACK_LIMIT + 1 - size))
+        if not chunk:
+            return None if size and not response.length else "http_payload_mismatch"
+        size += len(chunk)
+        if size > ASSET_FALLBACK_LIMIT:
+            return "http_body_limit"
+
+
 def _http(ip: str, port: int, spec: dict, *, references: _AssetReferences | None = None,
           asset_type: str | None = None) -> dict:
     path = _http_path(spec.get("path"))
@@ -279,6 +302,8 @@ def _http(ip: str, port: int, spec: dict, *, references: _AssetReferences | None
     observed = {}
     request_sent = False
     headers = {"Accept-Encoding": "gzip, identity" if allow_gzip else "identity"}
+    if asset_type is not None:
+        headers["Range"] = "bytes=0-0"
     if http_host is not None:
         observed["httpHost"] = http_host
         headers["Host"] = http_host if port == 80 else f"{http_host}:{port}"
@@ -335,7 +360,7 @@ def _http(ip: str, port: int, spec: dict, *, references: _AssetReferences | None
             if any(re.match(expected, value) for value in challenges):
                 return {**observed, "state": "reachable"}
             return {**observed, "state": "unknown", "reason": "http_payload_mismatch"}
-        if response.status != 200:
+        if response.status != 200 and not (asset_type is not None and response.status == 206):
             return {**observed, "state": "unknown", "reason": "http_status"}
         if content_type:
             actual_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -345,6 +370,11 @@ def _http(ip: str, port: int, spec: dict, *, references: _AssetReferences | None
             )
             if actual_type not in allowed_types:
                 return {**observed, "state": "unknown", "reason": "http_content_type"}
+        if asset_type is not None:
+            reason = _asset_body_error(response)
+            if reason:
+                return {**observed, "state": "unknown", "reason": reason}
+            return {**observed, "state": "reachable"}
         read = response.read
         body_marker_limit = HTTP_BODY_LIMIT
         if allow_gzip:
