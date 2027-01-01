@@ -1769,7 +1769,14 @@ def _postgresql(spec: dict) -> dict:
             context.verify_mode = ssl.CERT_NONE
             try:
                 with context.wrap_socket(connection) as encrypted:
-                    return {"state": "reachable", "postgresqlTls": "negotiated", "tlsVersion": encrypted.version()}
+                    version = encrypted.version()
+                    # Exchange close_notify before the TCP close so the peer's
+                    # final TLS records don't hit a closed socket and cause RST.
+                    # A peer that skips shutdown already proved TLS availability.
+                    encrypted.settimeout(1.0)
+                    with suppress(OSError):
+                        encrypted.unwrap()
+                    return {"state": "reachable", "postgresqlTls": "negotiated", "tlsVersion": version}
             except OSError:
                 return {"state": "unknown", "postgresqlTls": "failed", "reason": "postgresql_tls_handshake"}
     except TimeoutError:

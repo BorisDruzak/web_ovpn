@@ -2586,6 +2586,8 @@ def test_postgresql_probe_requires_protocol_response(monkeypatch):
 
     class TLS:
         fails = False
+        shutdown_error = None
+        shutdowns = 0
 
         def wrap_socket(self, socket):
             assert socket is connection and not self.check_hostname
@@ -2596,6 +2598,16 @@ def test_postgresql_probe_requires_protocol_response(monkeypatch):
 
         def version(self):
             return "TLSv1.3"
+
+        def settimeout(self, seconds):
+            self.timeout = seconds
+
+        def unwrap(self):
+            assert 0 < self.timeout <= 1
+            self.shutdowns += 1
+            if self.shutdown_error:
+                raise self.shutdown_error
+            return self
 
         def __enter__(self):
             return self
@@ -2615,6 +2627,12 @@ def test_postgresql_probe_requires_protocol_response(monkeypatch):
 
     check = public()
     assert (check["state"], check["postgresqlTls"], check["tlsVersion"]) == ("reachable", "negotiated", "TLSv1.3")
+    assert tls.shutdowns == 2
+    for error in (TimeoutError(), probes.ssl.SSLEOFError()):
+        tls.shutdown_error = error
+        assert public()["postgresqlTls"] == "negotiated"
+    assert tls.shutdowns == 4
+    tls.shutdown_error = None
     tls.fails = True
     check = public()
     assert (check["state"], check["postgresqlTls"], check["reason"]) == ("unknown", "failed", "postgresql_tls_handshake")
@@ -2625,6 +2643,7 @@ def test_postgresql_probe_requires_protocol_response(monkeypatch):
     connection.response = b"H"
     assert probes._probe(spec) == "unreachable"
     assert public()["reason"] == "unexpected_response"
+    assert tls.shutdowns == 4
 
 
 def test_inventory_observer_service_probes_only_the_confirmed_vm(monkeypatch):
