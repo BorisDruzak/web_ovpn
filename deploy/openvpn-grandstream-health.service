@@ -1,0 +1,22 @@
+[Unit]
+Description=Read aggregate PBX extension availability via AMI TLS
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+RuntimeDirectory=openvpn-grandstream-health
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+UMask=0022
+LoadCredential=ami.json:/etc/openvpn-web/grandstream/ami.json
+LoadCredential=ami.crt:/etc/openvpn-web/grandstream/ami.crt
+LoadCredential=ami.secret:/etc/openvpn-web/grandstream/ami.secret
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/openvpn-web/grandstream_ami.py --health
+TimeoutStartSec=16s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+LimitCORE=0
+StandardOutput=null

@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -102,7 +103,23 @@ def collect(*, address: str, source: str, server_name: str, ca_file: str, userna
     return {"observedAt": datetime.now(timezone.utc).isoformat(), "states": states}
 
 
-def main() -> int:
+def health_report(data: dict, address: str, loopback: str) -> dict:
+    """Summarize extension hints, excluding the local loopback and all identifiers."""
+    counts = [state for number, state in data["states"].items() if number != loopback]
+    unavailable = counts.count("unavailable")
+    unknown = counts.count("unknown")
+    return {"observedAt": data["observedAt"], "address": address, "total": len(counts),
+            "available": len(counts) - unavailable - unknown, "unknown": unknown}
+
+
+def publish_health(report: dict) -> None:
+    folder = Path(os.environ["RUNTIME_DIRECTORY"])
+    pending = folder / "health.tmp"
+    pending.write_text(json.dumps(report), encoding="ascii")
+    pending.replace(folder / "health.json")
+
+
+def main(*, health: bool = False) -> int:
     """Run once with systemd credentials. Never forward a raw exception or AMI response."""
     try:
         folder = Path(os.environ["CREDENTIALS_DIRECTORY"])
@@ -110,6 +127,9 @@ def main() -> int:
         data = collect(address=config["address"], source=config["source"],
                        server_name=config["server_name"], username=config["username"],
                        ca_file=str(folder / "ami.crt"), secret=(folder / "ami.secret").read_text("ascii"))
+        if health:
+            publish_health(health_report(data, config["address"], os.environ.get("AMI_LOOPBACK", "")))
+            return 0
     except (AmiError, OSError, ValueError, KeyError, TypeError):
         return 1
     print(json.dumps(data))
@@ -117,4 +137,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(health=sys.argv[1:] == ["--health"]))

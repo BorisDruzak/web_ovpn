@@ -49,7 +49,7 @@ PROBE_METHODS = {
     "sip_options": "SIP OPTIONS (UDP)", "icmp": "ICMP", "vlan_transit": "ICMP · VLAN",
     "wireguard_policy": "Маршрут · WireGuard", "ipmi_lan": "IPMI LAN (UDP)", "rtsp_options": "RTSP OPTIONS",
     "ssh_identification": "SSH", "ftp_features": "FTP FEAT", "tls_certificate": "Сертификат TLS",
-    "tls_handshake": "Рукопожатие TLS",
+    "tls_handshake": "Рукопожатие TLS", "ami_tls": "AMI TLS",
     "mongodb_ping": "MongoDB ping", "amqp_start": "AMQP Connection.Start", "redis_ping": "Redis PING",
 }
 DEPENDENCY_PROTOCOLS = {"mongodb_ping", "amqp_start", "redis_ping"}
@@ -1360,6 +1360,32 @@ def _sip_response_code(response: bytes, transaction: str) -> int | None:
     return None
 
 
+AMI_HEALTH = "/run/ucm-report/health.json"
+
+
+def _ami_health(spec: dict) -> dict:
+    """Read only the aggregate from the isolated AMI worker, never dial a SIP port."""
+    missing = {"state": "unknown", "method": "AMI TLS · нет данных"}
+    try:
+        with open(AMI_HEALTH, "rb") as stream:
+            report = json.loads(stream.read(1024))
+        stamp = datetime.fromisoformat(report["observedAt"])
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+        total, available, unknown = (report[key] for key in ("total", "available", "unknown"))
+        if (spec.get("port") != 5039 or spec.get("ip") != report["address"]
+                or not isinstance(report["address"], str) or not 0 <= age <= 300
+                or any(type(n) is not int or n < 0 for n in (total, available, unknown))
+                or not 1 <= total <= 4096 or available + unknown > total):
+            return missing
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return missing
+    state = "unknown" if unknown else "unreachable"
+    if available:
+        state = "reachable"
+    return {"state": state, "method": f"AMI TLS · доступно {available}/{total}",
+            "checkedAt": stamp.isoformat()}
+
+
 def _sip_options(spec: dict) -> dict:
     port = spec.get("port")
     transport = spec.get("transport", "udp")
@@ -2069,6 +2095,7 @@ def apply_service_probes(nodes: list[dict], configured: dict) -> None:
         identity_at = node.get("probeTargetIdentityAt") if service or identity_method else None
         for spec in specs:
             protocol = spec["type"]
+            measured_at = None
             vlan = node.get("probeTargetVlan")
             method = PROBE_METHODS[protocol]
             if protocol == "sip_options" and spec.get("transport") == "tcp":
@@ -2085,6 +2112,10 @@ def apply_service_probes(nodes: list[dict], configured: dict) -> None:
                         and "arp_expected_mac" in spec
                         and (arp := _local_arp_diagnostic(spec.get("ip"), spec["arp_expected_mac"]))):
                     details["arpDiagnostic"] = arp
+            elif protocol == "ami_tls":
+                details = _ami_health(spec)
+                method = details["method"]
+                measured_at = details.get("checkedAt")
             elif vlan:
                 details = _probe_over_vlan(spec, vlan)
             elif protocol == "openvpn_management" and valid_port is not None:
@@ -2160,12 +2191,12 @@ def apply_service_probes(nodes: list[dict], configured: dict) -> None:
                 "target": spec.get("ip") if not skip_reason and (
                     protocol in {"icmp", "vlan_transit", "sip_options", "ipmi_lan", "rtsp_options", "ssh_identification", "ftp_features",
                                  "zabbix_api", "postgresql", "dns", "ldap", "ldaps", "smb", "tls_certificate", "tcp_connect",
-                                 "ntp", "winrm", "rdp_negotiation", "tls_handshake"}
+                                 "ntp", "winrm", "rdp_negotiation", "tls_handshake", "ami_tls"}
                     or protocol in DEPENDENCY_PROTOCOLS or "probeTargetIP" in node
                     or (protocol in {"http", "https"} and spec.get("report_target") is True
                         and details.get("reason") != "http_configuration")
                 ) else None,
-                "checkedAt": datetime.now(timezone.utc).isoformat(),
+                "checkedAt": measured_at or datetime.now(timezone.utc).isoformat(),
             }
             if identity_at and not skip_reason and (service or protocol == "icmp"):
                 observation["identityCheckedAt"] = identity_at

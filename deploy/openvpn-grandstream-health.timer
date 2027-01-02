@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh aggregate AMI health
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=90s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
