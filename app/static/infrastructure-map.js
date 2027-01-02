@@ -1484,6 +1484,7 @@ import { setupInfrastructureVr } from './infrastructure-xr.js';
     tls_handshake_rejected: 'Сервер отклонил рукопожатие TLS',
     tls_handshake_unconfirmed: 'Рукопожатие TLS не подтверждено',
     tls_certificate_expired: 'Срок действия сертификата истёк',
+    tls_certificate_revoked: 'Удостоверяющий центр отозвал сертификат',
     tls_certificate_expiring: 'Срок действия сертификата истекает в ближайшие 30 дней',
     tls_certificate_not_yet_valid: 'Сертификат ещё не вступил в силу',
     tls_certificate_unconfirmed: 'Сертификат TLS не подтверждён',

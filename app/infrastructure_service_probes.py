@@ -49,7 +49,7 @@ PROBE_METHODS = {
     "sip_options": "SIP OPTIONS (UDP)", "icmp": "ICMP", "vlan_transit": "ICMP · VLAN",
     "wireguard_policy": "Маршрут · WireGuard", "ipmi_lan": "IPMI LAN (UDP)", "rtsp_options": "RTSP OPTIONS",
     "ssh_identification": "SSH", "ftp_features": "FTP FEAT", "tls_certificate": "Сертификат TLS",
-    "tls_handshake": "Рукопожатие TLS", "ami_tls": "AMI TLS",
+    "tls_handshake": "Рукопожатие TLS", "ami_tls": "AMI TLS", "ca_registry": "Реестр УЦ · SIP TLS",
     "mongodb_ping": "MongoDB ping", "amqp_start": "AMQP Connection.Start", "redis_ping": "Redis PING",
 }
 DEPENDENCY_PROTOCOLS = {"mongodb_ping", "amqp_start", "redis_ping"}
@@ -1360,6 +1360,39 @@ def _sip_response_code(response: bytes, transaction: str) -> int | None:
     return None
 
 
+CA_RECEIPT = "/var/lib/ucm-ca-report/status.json"
+
+
+def _registry_result(spec: dict, report: dict, now: datetime) -> dict:
+    fingerprint = report["sha256"]
+    if (not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)
+            or fingerprint != spec.get("sha256") or report["serial"] != spec.get("serial")
+            or not re.fullmatch(r"[0-9A-F]{1,40}", report["serial"])):
+        return {"state": "unknown", "reason": "tls_certificate_pin"}
+    age = (now - datetime.fromisoformat(report["observedAt"])).total_seconds()
+    expiry = datetime.fromisoformat(report["expiresAt"])
+    if not 0 <= age <= 900 or expiry.tzinfo is None or expiry != datetime.fromisoformat(spec["expiresAt"]):
+        return {"state": "unknown", "reason": "tls_certificate_unconfirmed"}
+    result = {"tlsExpiresAt": expiry.isoformat()}
+    if report["status"] == "R":
+        return {**result, "state": "unreachable", "reason": "tls_certificate_revoked"}
+    if report["status"] == "E" or expiry <= now:
+        return {**result, "state": "unreachable", "reason": "tls_certificate_expired"}
+    if report["status"] != "V" or spec.get("installed_sha256") != fingerprint:
+        return {**result, "state": "unknown", "reason": "tls_certificate_unconfirmed"}
+    return {**result, "state": "reachable"}
+
+
+def _ca_registry(spec: dict) -> dict:
+    """Only inspect the pinned local ledger report. Never connect to a SIP listener."""
+    try:
+        with open(CA_RECEIPT, "rb") as stream:
+            report = json.loads(stream.read(1025))
+        return _registry_result(spec, report, datetime.now(timezone.utc))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return {"state": "unknown", "reason": "tls_certificate_unconfirmed"}
+
+
 AMI_HEALTH = "/run/ucm-report/health.json"
 
 
@@ -2112,6 +2145,8 @@ def apply_service_probes(nodes: list[dict], configured: dict) -> None:
                         and "arp_expected_mac" in spec
                         and (arp := _local_arp_diagnostic(spec.get("ip"), spec["arp_expected_mac"]))):
                     details["arpDiagnostic"] = arp
+            elif protocol == "ca_registry":
+                details = _ca_registry(spec)
             elif protocol == "ami_tls":
                 details = _ami_health(spec)
                 method = details["method"]

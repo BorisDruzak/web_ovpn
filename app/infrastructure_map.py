@@ -1012,7 +1012,8 @@ def _public_service_check(check: dict, now: datetime) -> dict:
             result["rtspStatus"] = rtsp
         if reason == "rtsp_connection_refused" or (rtsp == 401 and reason == "rtsp_auth_required"):
             result["reason"] = reason
-    if result["method"] in {"Сертификат TLS", "Рукопожатие TLS"} or (result["method"] == "HTTPS" and not result["stale"]):
+    certificate_check = result["method"] in {"Сертификат TLS", "Реестр УЦ · SIP TLS"}
+    if certificate_check or result["method"] == "Рукопожатие TLS" or (result["method"] == "HTTPS" and not result["stale"]):
         expires = _time(check.get("tlsExpiresAt"))
         version = check.get("tlsVersion")
         if expires:
@@ -1024,8 +1025,8 @@ def _public_service_check(check: dict, now: datetime) -> dict:
         "tls_connection_refused", "timeout", "transport_error",
     }:
         result["reason"] = reason
-    if result["method"] == "Сертификат TLS":
-        if reason in {"probe_configuration", "tls_certificate_pin", "tls_certificate_expired",
+    if certificate_check:
+        if reason in {"probe_configuration", "tls_certificate_pin", "tls_certificate_expired", "tls_certificate_revoked",
                       "tls_certificate_not_yet_valid", "tls_certificate_unconfirmed",
                       "tls_certificate_verification_failed", "tls_connection_refused",
                       "timeout", "transport_error"}:
